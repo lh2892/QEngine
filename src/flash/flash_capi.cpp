@@ -760,6 +760,15 @@ struct FE {
         for (Worker* w : W) if (w->cold_bytes() > 10e9) return false;
         return true;
     }
+    // a divergence point inside the system part (the shared head of two system prompts that differ near their end, e.g. by
+    // a date line) is pinned like the system end, if at least this many tokens in (FLASH_PIN_HEAD_MIN, 0: off). Without it
+    // the head survives only as the conversation's own checkpoints, the oldest of which go first (ckpt_keep), so a later
+    // prompt with the same head and a different tail starts from 0 once that conversation has grown.
+    int pin_head_min = 4096;
+    // the state at pos is a pin candidate: the system end (kind 1), or a divergence point in the system part (kind 5)
+    bool pin_worthy(int kind, int pos, int hint) const {
+        return kind == 1 || (kind == 5 && pin_head_min > 0 && pos >= pin_head_min && pos < hint);
+    }
     unsigned long long tick = 0;
     const Conv* hold = nullptr;   // the conversation a start is restoring from (never evicted meanwhile)
     const Pin* hold_pin = nullptr;  // the pinned prefix a start is restoring from (drop_pin skips it meanwhile)
@@ -2103,8 +2112,9 @@ struct FE {
         pins.push_back(std::move(p));
         pin_used += need;
         n_pin++;
-        fprintf(stderr, "[qflash] archive: pinned system prefix %d tokens of slot %d (%.2f GB: KV %.2f + state %.2f; "
-                        "pinned %.2f of %.2f GB, %zu prefixes, %.1f ms)\n", pos, s, need / 1e9, (need - blob_bytes(*st)) / 1e9,
+        fprintf(stderr, "[qflash] archive: pinned system %s %d tokens of slot %d (%.2f GB: KV %.2f + state %.2f; "
+                        "pinned %.2f of %.2f GB, %zu prefixes, %.1f ms)\n", st->kind == 5 ? "head" : "prefix", pos, s,
+                need / 1e9, (need - blob_bytes(*st)) / 1e9,
                 blob_bytes(*st) / 1e9, pin_used / 1e9, pin_budget / 1e9, pins.size(), now_ms() - t0);
     }
     // ---- the disk cache (--disk-cache, kv_disk.h): a tier under the host archive. Null: off,
@@ -3429,7 +3439,7 @@ static void ppb_finish(FE* e, FE::Pf& pf) {
         st->prev_m = 0;
         st->kind = ck_kind(e, pf, pos);
         e->add_ck(e->sl[pf.slot].conv, st);
-        if (st->kind == 1) e->pin_prefix(pf.slot, pos, st);
+        if (e->pin_worthy(st->kind, pos, pf.hint)) e->pin_prefix(pf.slot, pos, st);
     }
     pf.cks.clear();
     pf.ckst.clear();
@@ -4581,6 +4591,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->budget = gb > 0 ? (size_t)(gb * 1e9) : 0;
         e->ckpt_every = std::max(0, env_int("FLASH_CKPT", e->ckpt_every));  // 0 (or below): no periodic checkpoints
         e->ckpt_min = env_int("FLASH_CKPT_MIN", e->ckpt_min);
+        e->pin_head_min = std::max(0, env_int("FLASH_PIN_HEAD_MIN", e->pin_head_min));
         e->end_cut = env_int("FLASH_END_CUT", e->end_cut);
         e->reserve = env_int("FLASH_SLOT_RESERVE", e->reserve);
         e->sl.assign(e->W[0]->num_slots(), Slot{});
@@ -5224,7 +5235,8 @@ static void take_ck(FE* e, const FE::Pf& pf, int pos) {
     if (kind == 8 && e->sl[pf.slot].conv) kve::drop_oldest_kind(*e->sl[pf.slot].conv, 8, e->ckpt_tail - 1);
     auto st = e->save_state(pf.slot, false, kind);
     e->add_ck(e->sl[pf.slot].conv, st);  // (the prompt's slot: qe_prefill_multi)
-    if (kind == 1) e->pin_prefix(pf.slot, pos, st);  // the system end of an agent kind: pinned outside the LRU
+    // the system end of an agent kind, or the shared head of a system part that changed near its end: pinned outside the LRU
+    if (e->pin_worthy(kind, pos, pf.hint)) e->pin_prefix(pf.slot, pos, st);
 }
 
 // debug, off by default: FLASH_PF_PASS_LOG=1 prints every prefill pass (rows, prompts, wall ms); FLASH_PROF_PF=a,b:
