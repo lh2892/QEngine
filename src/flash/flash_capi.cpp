@@ -404,6 +404,8 @@ struct Pin {
     std::shared_ptr<State> st;
     size_t bytes = 0;         // host bytes of kv + st (counted in the pin budget, not the archive's)
     unsigned long long used = 0;
+    int hits = 0;             // starts that reused it after it was made (a pin start, or the same system end met again)
+    double t_used = 0;        // s, last pinned or reused
 };
 static size_t blob_bytes(const HBlob& b) {
     size_t t = 0;
@@ -832,6 +834,12 @@ struct FE {
     // the head survives only as the conversation's own checkpoints, the oldest of which go first (ckpt_keep), so a later
     // prompt with the same head and a different tail starts from 0 once that conversation has grown.
     int pin_head_min = 4096;
+    // pin eviction (segmented LRU): a pin reused within this many hours is protected; the budget drops the unprotected ones
+    // first (FLASH_PIN_PROTECT_H, 0: plain LRU)
+    double pin_protect_h = 48;
+    bool pin_protected(const Pin& x, double now) const {
+        return pin_protect_h > 0 && x.hits > 0 && now - x.t_used < pin_protect_h * 3600;
+    }
     // the state at pos is a pin candidate: the system end (kind 1), or a divergence point in the system part (kind 5)
     bool pin_worthy(int kind, int pos, int hint) const {
         return kind == 1 || (kind == 5 && pin_head_min > 0 && pos >= pin_head_min && pos < hint);
@@ -2247,14 +2255,22 @@ struct FE {
         return true;
     }
     // ---- pinned prefixes (FLASH_PREFIX_GB)
-    // drop the least recently used pinned prefix (no priority, user decision 2026-11-12); false: none
+    // drop a pinned prefix; false: none. Segmented LRU: the least recently used of the pins not reused lately (never
+    // since they were made, or not for FLASH_PIN_PROTECT_H hours) goes first, so system prompts that change on every run
+    // do not push out the stable ones; when every pin was reused lately, the least recently used of all
     bool drop_pin(const char* why) {
+        const double now = now_ms() / 1e3;
         auto v = pins.end();
-        for (auto it = pins.begin(); it != pins.end(); ++it)
-            if (&*it != hold_pin && (v == pins.end() || it->used < v->used)) v = it;
+        bool vp = false;
+        for (auto it = pins.begin(); it != pins.end(); ++it) {
+            if (&*it == hold_pin) continue;
+            const bool p = pin_protected(*it, now);
+            if (v == pins.end() || (vp && !p) || (p == vp && it->used < v->used)) v = it, vp = p;
+        }
         if (v == pins.end()) return false;
-        fprintf(stderr, "[qflash] archive: pinned prefix %zu tokens dropped (%s; %.2f GB, pinned %.2f of %.2f GB)\n",
-                v->toks.size(), why, v->bytes / 1e9, (pin_used - v->bytes) / 1e9, pin_budget / 1e9);
+        fprintf(stderr, "[qflash] archive: pinned prefix %zu tokens dropped (%s; reused %d times%s; %.2f GB, pinned %.2f of %.2f GB)\n",
+                v->toks.size(), why, v->hits, vp ? ", every pin protected" : "", v->bytes / 1e9,
+                (pin_used - v->bytes) / 1e9, pin_budget / 1e9);
         pin_used -= v->bytes;
         pins.erase(v);
         n_pin_drop++;
@@ -2270,8 +2286,10 @@ struct FE {
         Slot& q = sl[s];
         Conv* c = q.conv;
         if (!pin_budget || !budget || !c || pos < ckpt_min || (int)q.hist.size() < pos) return;
-        if (Pin* x = find_pin(q.hist.data(), pos, c->steer)) {
+        if (Pin* x = find_pin(q.hist.data(), pos, c->steer)) {  // the same system end again: a reuse
             x->used = ++tick;
+            x->hits++;
+            x->t_used = now_ms() / 1e3;
             return;
         }
         if (qe_memp::holding()) return;  // (host memory pressure: no new pinned prefix)
@@ -2307,6 +2325,7 @@ struct FE {
         p.st = st;
         p.bytes = need;
         p.used = ++tick;
+        p.t_used = now_ms() / 1e3;
         pins.push_back(std::move(p));
         pin_used += need;
         n_pin++;
@@ -5137,6 +5156,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->ckpt_every = std::max(0, env_int("FLASH_CKPT", e->ckpt_every));  // 0 (or below): no periodic checkpoints
         e->ckpt_min = env_int("FLASH_CKPT_MIN", e->ckpt_min);
         e->pin_head_min = std::max(0, env_int("FLASH_PIN_HEAD_MIN", e->pin_head_min));
+        e->pin_protect_h = std::max(0.0, env_double("FLASH_PIN_PROTECT_H", e->pin_protect_h));
         e->end_cut = env_int("FLASH_END_CUT", e->end_cut);
         e->reserve = env_int("FLASH_SLOT_RESERVE", e->reserve);
         e->sl.assign(e->W[0]->num_slots(), Slot{});
@@ -5654,6 +5674,8 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         target->kv_n = L;
         target->ck.push_back(pn.st);
         pn.used = ++e->tick;
+        pn.hits++;
+        pn.t_used = FE::now_ms() / 1e3;
         e->n_pin_hit++;
         e->last_copied = L;
         e->last_from_archive = true;
