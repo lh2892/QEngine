@@ -2072,6 +2072,18 @@ struct FE {
             if (x.steer == sk && (int)x.toks.size() == pos && std::equal(x.toks.begin(), x.toks.end(), ids)) return &x;
         return nullptr;
     }
+    // a new conversation started from at least a pin's tokens (from the pin, or from another conversation's checkpoint
+    // while those are still in the archive): every such pin was reused, so the eviction tiers see it before the
+    // conversations of its agent kind are gone (a turn of the same conversation is no reuse: the caller skips it)
+    void touch_pins(const int* ids, int L, long long sk, const Pin* skip) {
+        const double now = now_ms() / 1e3;
+        for (auto& x : pins)
+            if (&x != skip && x.steer == sk && (int)x.toks.size() <= L && std::equal(x.toks.begin(), x.toks.end(), ids)) {
+                x.hits++;
+                x.t_used = now;
+                x.used = ++tick;
+            }
+    }
     // pin the system end of slot s at pos (its rows [0, pos) are in its region, st = its committed state at pos)
     void pin_prefix(int s, int pos, const std::shared_ptr<State>& st) {
         Slot& q = sl[s];
@@ -4654,6 +4666,11 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     const char* src = "new";  // where the start resumed (slow-start log)
     bool l_ck = false;         // the resume point L is a checkpoint the conversation keeps ([qfn-ck-near])
     double ms_save = 0, ms_pin = 0;
+    // a new conversation (from a pin, or from a checkpoint another conversation could share: a system end, a periodic
+    // checkpoint or a divergence point), not the next turn of one (its live or archived end, its prompt-end state 7, its
+    // turn-end checkpoint 4 or prompt end - 1 state 2, all of which 1.5.0 resumes a conversation's own next turn from)
+    const bool new_start = !s.live && (s.pin || (s.c && s.st && s.st != s.c->end &&
+                                                 (s.st->kind == 1 || s.st->kind == 3 || s.st->kind == 5)));
     e->hold = s.c;
     int L = 0, y = -1;
     e->last_copied = 0;
@@ -4837,6 +4854,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
             it = it->slot < 0 ? e->convs.erase(it) : std::next(it);
         target->ck.clear();
     }
+    if (e->pin_budget && new_start && L > 0) e->touch_pins(ids, L, sk, s.pin);
     // a start resumed exactly at its system end from a conversation's checkpoint: that prefix is pinned if it is not yet
     // (the pin was dropped, or the checkpoint predates it)
     if (e->pin_budget && hint == L && L > 0 && !s.pin && !s.live && s.st && !s.st->pend) {
