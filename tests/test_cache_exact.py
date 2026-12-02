@@ -123,8 +123,9 @@ def flow():
             a = {k: a[k] for k in ks}
             if isinstance(a.get("opts"), dict):  # the client re-serializes nested objects in its own order too
                 a["opts"] = {k: a["opts"][k] for k in reversed(list(a["opts"]))}
+            # (the request handler parses an OpenAI client's JSON-string arguments into this dict before prompt())
             tcs.append({"id": f"c{i}", "type": "function",
-                        "function": {"name": c["name"], "arguments": json.dumps(a, ensure_ascii=False)}})
+                        "function": {"name": c["name"], "arguments": json.loads(json.dumps(a, ensure_ascii=False))}})
         return t1 + [{"role": "assistant", "content": "", "reasoning_content": "Saving the file.", "tool_calls": tcs},
                      {"role": "tool", "tool_call_id": "c0", "content": "written"},
                      {"role": "tool", "tool_call_id": "c1", "content": "a.md"}]
