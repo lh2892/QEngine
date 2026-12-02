@@ -907,6 +907,54 @@ def turn_key(text):
     return hashlib.blake2b(WS.sub("", text).encode(), digest_size=16).digest()
 
 
+_CALL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
+_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>(?=\s*(?:<parameter=|$))", re.S)
+
+
+def _canon_value(v):
+    """A tool-call parameter value as the template renders it back, up to JSON formatting: a non-string parameter is
+    parsed by the server (parse_tool_calls), handed to the client, and rendered again with tojson (sorted keys, escapes,
+    other number spelling: 1.50 -> 1.5), so a value that parses as an object, array, number, boolean or null is compared
+    as compact JSON with sorted keys. Text (including a JSON string literal) stays as written: the client gets it back
+    verbatim."""
+    try:
+        x = json.loads(v)
+    except Exception:
+        return v
+    if isinstance(x, str):
+        return v
+    return json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _canon_call(m):
+    name, body = m.group(1).strip(), m.group(2)
+    params, pos = [], 0
+    for pm in _PARAM_RE.finditer(body):
+        if body[pos:pm.start()].strip():
+            raise ValueError  # text between parameters: not a call the template renders, no semantic key
+        params.append((pm.group(1).strip(), _canon_value(pm.group(2))))
+        pos = pm.end()
+    if body[pos:].strip() or len({k for k, _ in params}) != len(params):
+        raise ValueError  # an unclosed / duplicate parameter: the client gets something else back
+    return "<tool_call><function=%s>%s</function></tool_call>" % (
+        name, "".join("<parameter=%s>%s</parameter>" % kv for kv in sorted(params)))
+
+
+def turn_key_sem(text):
+    """[cache-exact] Key of an assistant turn up to the order of its tool-call parameters (and JSON key order inside
+    object values), or None when the turn has no tool call or one this can't read. A client (Hermes) that sends the
+    arguments back in another order than the model wrote them renders other text, which turn_key doesn't match: the
+    reply was prefilled again from that point (REPLY_CHANGED). Same function name, same parameter names and values,
+    same call order: the same calls, so the generated ids (what the KV cache holds) can stand for the client's text."""
+    if "<tool_call>" not in text:
+        return None
+    try:
+        c = _CALL_RE.sub(_canon_call, text)
+    except ValueError:
+        return None
+    return hashlib.blake2b(b"sem\0" + WS.sub("", c).encode(), digest_size=16).digest()
+
+
 class Ids(list):
     """Prompt token ids plus the end of the system part (see Generator.encode) and, for prompts
     with images, mm = (image embeddings, M-RoPE positions, position shift) for the engine."""
@@ -1930,7 +1978,12 @@ class Generator:
                 t = self.seg_cache.get(seg)
                 prot = mk is not None and SENT in seg
                 if t is None and seg.startswith("<|im_start|>assistant"):
-                    t = self.gen_turns.get(turn_key(mk.restore(seg) if prot else seg))
+                    plain = mk.restore(seg) if prot else seg
+                    t = self.gen_turns.get(turn_key(plain))
+                    if t is None and getattr(self, "gen_sem", None):  # [cache-exact] tool-call parameters reordered
+                        sk = turn_key_sem(plain)
+                        k = self.gen_sem.get(sk) if sk is not None else None
+                        t = self.gen_turns.get(k) if k is not None else None
                     if t is not None:
                         t = list(t) + self.im_end_nl if seg.endswith("<|im_end|>\n") else None
                     if t is not None:
@@ -2006,8 +2059,18 @@ class Generator:
             return
         head = prompt[len(prompt) - prompt[::-1].index(self.im_start) - 1:]
         t = array.array("i", list(head) + list(out))
-        k = turn_key(self.tok.decode(list(t), skip_special_tokens=False) + "<|im_end|>")
+        txt = self.tok.decode(list(t), skip_special_tokens=False) + "<|im_end|>"
+        k = turn_key(txt)
+        sk = turn_key_sem(txt)
         with self.seg_lock:
+            if sk is not None:  # [cache-exact] semantic key -> exact key; an entry whose turn was evicted just misses
+                sem = getattr(self, "gen_sem", None)
+                if sem is None:
+                    sem = self.gen_sem = collections.OrderedDict()
+                sem[sk] = k
+                sem.move_to_end(sk)
+                while len(sem) > 2 * len(self.gen_turns) + 1024:
+                    sem.popitem(last=False)
             old = self.gen_turns.pop(k, None)
             n = getattr(self, "gen_turn_tokens", 0) - (len(old) if old is not None else 0) + len(t)
             self.gen_turns[k] = t
