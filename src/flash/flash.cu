@@ -2299,6 +2299,7 @@ void Worker::alloc_state() {
     CUDA_CHECK(cudaHostAlloc((void**)&pfh_out_, 8, cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc((void**)&pfh_ple_, (size_t)pfbn_ * H * 2, cudaHostAllocDefault));
     cand_ = (float*)dalloc((size_t)MAXM * kTopK * 2 * 4);
+    tks_ = (float*)dalloc(topk_split_tmp_bytes(MAXM));
     cand_all_ = (float*)dalloc((size_t)p_.ngpu * MAXM * kTopK * 2 * 4);
     motok_ = (int*)dalloc(MAXM * 4);
     mposd_ = (int*)dalloc(4);
@@ -5282,6 +5283,14 @@ void Worker::set_ban(int slot, const int* ids, int n) {
     CUDA_CHECK(cudaStreamSynchronize(st_));  // (row is on the stack)
 }
 
+// local top-kTopK of the head's m rows -> cand_: split over 16 blocks per row (FLASH_TOPK_SPLIT, default 1; 0: the
+// one-block-per-row topk_kernel). Qwen4-35B decode, 3 rows x 124K: 83 us -> see notes/qwen4-35b-port.md
+void Worker::topk_rows(int nv, int m) {
+    static const bool split = env_int("FLASH_TOPK_SPLIT", 1);
+    if (split) topk_local_split(logits_, nv, m, 0, cand_, tks_, st_);
+    else topk_local(logits_, nv, m, 0, cand_, st_);
+}
+
 void Worker::head_sample(int m, int* dst) {  // full lm_head, local top-64 -> gathered -> same sample on every card
     const int nv = p_.voc1 - p_.voc0;
     if (nf_d_) k_nonfinite<<<8, 256, 0, st_>>>(x_, m, H, nf_d_, nfr_d_, MAXM);  // guard, as in head()
@@ -5289,7 +5298,7 @@ void Worker::head_sample(int m, int* dst) {  // full lm_head, local top-64 -> ga
     if (con_) lp_copy(m);
     if (con_) k_mask_perm<<<dim3(32, m), 256, 0, st_>>>(logits_, nv, lmap_, mask_d_, MASK_WORDS);
     ban_apply(m, nv, nullptr);  // (single sequence: the bound slot)
-    topk_local(logits_, nv, m, 0, cand_, st_);
+    topk_rows(nv, m);
     k_remap_cand<<<(m * kTopK + 255) / 256, 256, 0, st_>>>(cand_, m * kTopK, lmap_);
     allgather_small(cand_, m * kTopK * 2, cand_all_, comm_, p_.rank, ctr_, st_);
     sample_rows(cand_all_, p_.ngpu, m, sp_, dst, st_, vchain_ && m > 1, vchain_ ? vtok_ + 1 : nullptr);
@@ -5352,7 +5361,7 @@ void Worker::head_sample_b(int m, int* dst, const int* rs, const int* ext) {  //
     if (con_) lp_copy(m);
     if (con_) k_mask_perm<<<dim3(32, m), 256, 0, st_>>>(logits_, nv, lmap_, mask_d_, MASK_WORDS);  // (a constrained batch of one)
     ban_apply(m, nv, rs ? rs : rslot_);
-    topk_local(logits_, nv, m, 0, cand_, st_);
+    topk_rows(nv, m);
     k_remap_cand<<<(m * kTopK + 255) / 256, 256, 0, st_>>>(cand_, m * kTopK, lmap_);
     allgather_small(cand_, m * kTopK * 2, cand_all_, comm_, p_.rank, ctr_, st_);
     sample_rows_slots(cand_all_, p_.ngpu, m, spslot_, rs ? rs : rslot_, sson_d_, dst, st_, ext);

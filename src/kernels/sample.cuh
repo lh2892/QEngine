@@ -59,6 +59,9 @@ void mask_logits(float* logits, int v, int vocab_off, const unsigned* bits, int 
 
 // pairs[m][kTopK][2] = (logit, global index as float bits), sorted descending
 void topk_local(const float* logits, int v, int m, int vocab_off, float* pairs, cudaStream_t st);
+// as topk_local over kSplitN chunks per row (more parallel, 4x the candidates per row); tmp: topk_split_tmp_bytes(m)
+void topk_local_split(const float* logits, int v, int m, int vocab_off, float* pairs, float* tmp, cudaStream_t st);
+size_t topk_split_tmp_bytes(int m);
 
 // Plain sampling: tokens[mi] ~ p(row mi) from gathered candidates [ngpu][m][kTopK][2].
 // chain: the rows are consecutive positions of one sequence being verified (sample-then-match): for the penalty

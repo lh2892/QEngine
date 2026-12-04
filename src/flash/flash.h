@@ -927,6 +927,7 @@ private:
     void body_mtp(int m, bool chain);
     void head(int m, int* dst, bool draft = false);
     void head_sample(int m, int* dst);
+    void topk_rows(int nv, int m);  // local top-k of the head rows -> cand_
     void trunk(int m, const int* toks);
     void mtp_core(int m, bool chain, const int* toks, int* out, const int* last_row);
     // [qfn-mtp-conf] draft count from the draft head's confidence (single-sequence MTP steps): FLASH_MTP_CONF (on),
@@ -1542,6 +1543,7 @@ private:
     bool sampling_ = false;
     SampleParams* sp_ = nullptr;
     float *cand_ = nullptr, *cand_all_ = nullptr;
+    float* tks_ = nullptr;  // split top-k scratch (topk_local_split, FLASH_TOPK_SPLIT)
     int* curpos_ = nullptr;   // positions of the layers being run (trunk posd_, MTP mposd_)
     int *motok_ = nullptr, *mposd_ = nullptr, *vtok_ = nullptr, *acc_ = nullptr, *dr_ = nullptr, *hist2_ = nullptr;
     int *em_ = nullptr, *em_h_ = nullptr;  // emitted tokens (host-mapped)
