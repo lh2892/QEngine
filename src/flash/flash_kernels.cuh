@@ -6004,20 +6004,20 @@ __global__ void __launch_bounds__(256) k_hcu_pf(const uint4* __restrict__ q, con
     }
 }
 // MoE prefill jobs: per expert the rows routed to it (token list + weight), jobs = local groups of hit experts
-// (+ the shared expert: all rows). One block of 512 threads.
-__global__ void __launch_bounds__(512) k_jobs_pf(int C, const int* __restrict__ gmap, const char* __restrict__ groups,
+// (+ the shared expert: all rows). One block of NE threads (one per expert).
+__global__ void __launch_bounds__(NE) k_jobs_pf(int C, const int* __restrict__ gmap, const char* __restrict__ groups,
                                                  ColdTab ct, int ndev, const int* __restrict__ gsel,
                                                  const float* __restrict__ gw, const float* __restrict__ gsh,
                                                  PfJob* __restrict__ jobs, int* __restrict__ tl, float* __restrict__ wl,
                                                  int* __restrict__ njobs, int* __restrict__ inv = nullptr) {
     __shared__ int cnt[NE + 1], off[NE + 1], fill[NE + 1], jbase[NE + 1], abase[NE + 1], nloc[NE];
-    __shared__ int wtot[16], wtot2[16], wtot3[16];
+    __shared__ int wtot[NEW], wtot2[NEW], wtot3[NEW];
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
     cnt[e] = 0;
     fill[e] = 0;
     if (e == 0) { cnt[NE] = C; fill[NE] = 0; }
     __syncthreads();
-    for (int i = e; i < C * TOPK; i += 512) atomicAdd(&cnt[gsel[i]], 1);
+    for (int i = e; i < C * TOPK; i += NE) atomicAdd(&cnt[gsel[i]], 1);
     __syncthreads();
     int ng = 0;
     int gm[NGRP];
@@ -6036,7 +6036,7 @@ __global__ void __launch_bounds__(512) k_jobs_pf(int C, const int* __restrict__ 
     if (lane == 31) { wtot[warp] = a; wtot2[warp] = b; wtot3[warp] = c3; }
     __syncthreads();
     int ba = 0, bb = 0, bc = 0, ta = 0, tb = 0, tc = 0;
-    for (int w2 = 0; w2 < 16; w2++) {
+    for (int w2 = 0; w2 < NEW; w2++) {
         if (w2 < warp) { ba += wtot[w2]; bb += wtot2[w2]; bc += wtot3[w2]; }
         ta += wtot[w2]; tb += wtot2[w2]; tc += wtot3[w2];
     }
@@ -6045,7 +6045,7 @@ __global__ void __launch_bounds__(512) k_jobs_pf(int C, const int* __restrict__ 
     abase[e] = bc + c3 - ar;
     if (e == 0) { off[NE] = ta; jbase[NE] = tb; abase[NE] = tc; }
     __syncthreads();
-    for (int i = e; i < C * TOPK; i += 512) {
+    for (int i = e; i < C * TOPK; i += NE) {
         const int ex = gsel[i];
         const int slot = off[ex] + atomicAdd(&fill[ex], 1);
         tl[slot] = i / TOPK;
@@ -6054,7 +6054,7 @@ __global__ void __launch_bounds__(512) k_jobs_pf(int C, const int* __restrict__ 
         // job writes the slot, it holds another expert's output from an earlier batch)
         if (inv) inv[i] = nloc[ex] > 0 ? slot : -1;
     }
-    for (int i = e; i < C; i += 512) { tl[ta + i] = i; wl[ta + i] = gsh[i]; }
+    for (int i = e; i < C; i += NE) { tl[ta + i] = i; wl[ta + i] = gsh[i]; }
     __syncthreads();
     auto mk = [&](int li) {
         const char* bp = grp_ptr(groups, li, ndev, ct, nullptr);
@@ -6317,15 +6317,15 @@ struct SlotBuf {  // slot rows [0, n1) in a, the rest in b (the big-batch extens
 // cnt[e]) in expert order (as k_jobs_pf lays them out), the shared expert's C slots follow; a window ends before the
 // expert that would overflow it, so every job (one expert, one row chunk) lies in one window and a slot's window
 // depends only on the routing counts (not on k_jobs_pf's atomic order inside an expert). Unused windows are empty.
-__global__ void __launch_bounds__(512) k_slot_cuts(int C, const int* __restrict__ gsel, int S, int np, int* __restrict__ cut) {
-    __shared__ int cnt[NE + 1], off[NE + 2], wt[16], lo;
+__global__ void __launch_bounds__(NE) k_slot_cuts(int C, const int* __restrict__ gsel, int S, int np, int* __restrict__ cut) {
+    __shared__ int cnt[NE + 1], off[NE + 2], wt[NEW], lo;  // one thread per expert (NE threads)
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
     cnt[e] = 0;
     if (e == 0) cnt[NE] = C;
     __syncthreads();
-    for (int i = e; i < C * TOPK; i += 512) atomicAdd(&cnt[gsel[i]], 1);
+    for (int i = e; i < C * TOPK; i += NE) atomicAdd(&cnt[gsel[i]], 1);
     __syncthreads();
-    int a = cnt[e];  // inclusive scan over experts 0..511 (the shared expert NE follows them)
+    int a = cnt[e];  // inclusive scan over experts 0..NE-1 (the shared expert NE follows them)
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) { const int v = __shfl_up_sync(0xffffffffu, a, o); if (lane >= o) a += v; }
     if (lane == 31) wt[warp] = a;
@@ -6341,7 +6341,7 @@ __global__ void __launch_bounds__(512) k_slot_cuts(int C, const int* __restrict_
         const int l = lo;
         __syncthreads();
         if (off[NE + 1] - l <= S) { if (e == 0) for (int q = p; q <= np; q++) cut[q] = off[NE + 1]; return; }
-        for (int x = e; x <= NE; x += 512)
+        for (int x = e; x <= NE; x += NE)
             if (off[x + 1] - l > S && off[x] - l <= S) {
                 if (p == np || off[x] == l) __trap();  // too few windows / an expert larger than a window: abort, never drop work
                 cut[p] = off[x];

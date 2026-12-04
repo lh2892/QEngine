@@ -4922,7 +4922,7 @@ void Worker::moe(Layer& L, int m) {
         if (slot || win) {
             // W4A8 down (prefill-r3): the act rows quantized in place, then s8 MMA (user decision: kernel -15 %)
             if (win) {
-                k_slot_cuts<<<1, 512, 0, st_>>>(m, gsel_, (int)srows, nwin, slcut_);
+                k_slot_cuts<<<1, NE, 0, st_>>>(m, gsel_, (int)srows, nwin, slcut_);
                 static bool said = false;
                 if (!said && p_.rank == 0) {
                     said = true;
