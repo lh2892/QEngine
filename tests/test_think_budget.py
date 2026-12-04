@@ -605,7 +605,7 @@ def main():
         kwa = {"chat_template_kwargs": {"enable_thinking": v}}
         r = c.post("/v1/chat/completions", json={"model": name, "messages": msgs, "max_tokens": 200, **kwa}).json()
         p = [l for l in open(log) if l.startswith("P ")][-1].split()
-        assert tok.decode([int(x) for x in p[3:]], skip_special_tokens=False).endswith("<think>\n"), v
+        assert tok.decode([int(x) for x in p[3:]], skip_special_tokens=False).endswith("<think>" if Q4 else "<think>\n"), v
         m = r["choices"][0]["message"]
         assert m.get("reasoning_content") and "</think>" not in (m["content"] or ""), (v, m)
         r = c.post("/v1/messages", json={"model": name, "messages": msgs, "max_tokens": 200, **kwa}).json()
@@ -624,7 +624,7 @@ def main():
 
     # start-up with a map: the banner (and the warning for a template whose efforts are not recognised)
     for tmpl, want, warn in ((None, "thinking budget by effort: low 40, xhigh 60, default none (template efforts "
-                                    "qwen3.8:", False),
+                                    + ("qwen4:" if Q4 else "qwen3.8:"), False),
                              (os.path.join(TMP, "no_effort.jinja"), "thinking budget by effort: low 40, xhigh 60", True)):
         a2 = app.parse_args(["--model", MODEL, "--engine-lib", so, "--metrics-port", "0", "--thinking-budget",
                              "low:40,xhigh:60", "--stats-file", os.path.join(TMP, "stats2.json")] +
@@ -636,7 +636,11 @@ def main():
         assert want in out, out
         assert ("were not recognised" in out) == warn, out
         assert (g2.effort_rules is think_budget.RAW_RULES) == warn
-        assert think_budget.budget_source({}, {}, g2.budget_map, g2.effort_rules) == (60, "effort:xhigh")
+        if Q4 and not tmpl:  # its own template: no effort = high, which this map has no entry for
+            assert think_budget.budget_source({}, {"reasoning_effort": "xhigh"}, g2.budget_map, g2.effort_rules) == (60, "effort:xhigh")
+            assert think_budget.budget_source({}, {}, g2.budget_map, g2.effort_rules)[0] is None
+        else:
+            assert think_budget.budget_source({}, {}, g2.budget_map, g2.effort_rules) == (60, "effort:xhigh")
         print("  start-up:", " | ".join(l for l in out.splitlines() if "thinking budget" in l))
     print("ok")
 

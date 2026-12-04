@@ -1279,6 +1279,10 @@ class Generator:
             self.tmpl = Dsv4Template(prof)
         else:
             self.tmpl = Template(args.template)
+        # Qwen4-35B-A3B rendered with its own chat_template.jinja: efforts mapped onto its levels (qwen4_template_kwargs)
+        # and its known rules; any other --template is probed as for the other models
+        self.qwen4_tmpl = bool(getattr(prof, "is_qwen4", False) and args.template and os.path.realpath(args.template)
+                               == os.path.realpath(os.path.join(args.model, "chat_template.jinja")))
         # encode(): the prompt is tokenized segment by segment at this atomic special token
         self.seg_mark = "<｜User｜>" if prof.defaults.get("renderer") == "dsv4" else prof.defaults.get("seg_mark", "<|im_start|>")
         self.marks = Markers(self.tok, tok_json)  # markers in content stay plain text (issue #7)
@@ -1422,7 +1426,7 @@ class Generator:
                   "tokens): budgets are ignored and max_tokens may end inside <think>", flush=True)
         # how the template renders reasoning_effort (the key of a per-effort budget map; issue #4)
         probe = [{"role": "user", "content": "probe"}]
-        if getattr(prof, "is_qwen4", False):  # its template's levels are known (the probe would read effort off as a level)
+        if self.qwen4_tmpl:  # its template's levels are known (the probe would read effort off as a level)
             from think_budget import QWEN4_RULES
             self.effort_rules = QWEN4_RULES
         else:
@@ -1659,7 +1663,7 @@ class Generator:
                 else:
                     kw["enable_thinking"] = think
                     text += "" if think else "</think>"
-            elif getattr(self.profile, "is_qwen4", False):
+            elif self.qwen4_tmpl:
                 # Qwen4-35B-A3B: its own template (efforts mapped, qwen4_template_kwargs); the loop guard's thinking turn on a
                 # no-think request opens the generation prompt's empty block (the system turn still says effort off: the
                 # cached prefix holds)
