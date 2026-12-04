@@ -7519,10 +7519,11 @@ void Worker::spec_body(int k, bool lookup, int kd) {
     k_draft0<<<1, 32, 0, st_>>>(motok_, acc_, dr_);
     if (conf) {
         k_conf0<<<1, 32, 0, st_>>>(dconf_, acc_, cprod_, cgo_, em_, conf_tau_, conf_kmin_, conf_kmax_);
-        // passes j < kmin always run (k_conf0 / k_conf_upd set go for them): captured straight into the step graph, as
-        // the fixed chain; only the optional passes sit behind a conditional node (a taken IF body cost ~85 us of idle
-        // GPU before its first kernel on 2 x 3090, Qwen4-35B trace: two per step at kmin 3)
-        static const bool cond_all = env_int("FLASH_MTP_COND_ALL", 0);
+        // FLASH_MTP_COND_INLINE=1: the passes j < kmin (always taken: k_conf0 / k_conf_upd set go for them) captured
+        // straight into the step graph, only the optional ones behind a conditional node. Same tokens; off by default:
+        // the trace showed ~85 us of idle GPU before each taken IF body (Qwen4-35B, 2 cards), but Flash-Next on its 3
+        // cards ran 0.06 ms per step slower inlined (median 11.83 vs 11.77 ms, 3 interleaved pairs)
+        static const bool cond_all = !env_int("FLASH_MTP_COND_INLINE", 0);
         for (int j = 1; j < conf_kmax_; j++) {
             auto pass = [&] {
                 k_setpos<<<1, 1, 0, st_>>>(mposd_, posd_, j - 1);

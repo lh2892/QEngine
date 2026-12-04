@@ -28,9 +28,9 @@ struct ModelProfile {
     int ngram_rows;          // rows of one n-gram table shard (ple_embedding.ngram_embedding.shard_i)
     int native_ctx;          // trained context (max_position_embeddings): YaRN only above it
     bool tp3;                // the head counts split over 3 tensor-parallel ranks
-    // FLASH_MTP_CONF default: the confidence-sized draft chain (kmin 3 .. kmax 5). Qwen4-35B: off (fixed k): its draft
-    // passes are short, so the chain's conditional-node idle (~85 us per optional pass) outweighs the extra drafts
-    // (server, 6-bit + draft vocabulary: fixed k=3 299 / 356 tok/s narrative / code vs chain 284 / 341)
+    // FLASH_MTP_CONF default: the confidence-sized draft chain (kmin 3 .. kmax 5). Qwen4-35B: off (fixed k; the server
+    // default is k=2): server, 6-bit + draft vocabulary, narrative / code tok/s: fixed k=3 299 / 356 vs chain 284 / 341
+    // (INT8 shared: 283 / 339 vs 265 / 333)
     bool mtp_conf;
 };
 
