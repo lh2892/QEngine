@@ -1558,8 +1558,11 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     const std::string ep = pre + "mlp.experts.", sp = pre + "mlp.shared_expert.";
     const TensorInfo* q[2][4] = {{&T(st, ep + "gate_up_proj.weight_packed"), &T(st, ep + "gate_up_proj.weight_scale"),
                                   &T(st, ep + "down_proj.weight_packed"), &T(st, ep + "down_proj.weight_scale")},
-                                 {&T(st, sp + "gate_up_proj.weight_packed"), &T(st, sp + "gate_up_proj.weight_scale"),
-                                  &T(st, sp + "down_proj.weight_packed"), &T(st, sp + "down_proj.weight_scale")}};
+                                 // (INT8 shared expert, L.sh_n: none of its INT4 groups is read, the routed tensors stand in)
+                                 {&T(st, L.sh_n ? ep + "gate_up_proj.weight_packed" : sp + "gate_up_proj.weight_packed"),
+                                  &T(st, L.sh_n ? ep + "gate_up_proj.weight_scale" : sp + "gate_up_proj.weight_scale"),
+                                  &T(st, L.sh_n ? ep + "down_proj.weight_packed" : sp + "down_proj.weight_packed"),
+                                  &T(st, L.sh_n ? ep + "down_proj.weight_scale" : sp + "down_proj.weight_scale")}};
     // staging of CH groups per batch, one record per group: gate_up rows [256][320] int32 + [256][20] f16, down
     // [2560][16] int32 + [2560][1] f16. Two pinned host + device buffers: the gather of batch j + 1 (FLASH_LOAD_THREADS
     // threads, the small row copies out of the mapped file are the cost) overlaps the copy and repack of batch j
