@@ -5008,6 +5008,7 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
     constexpr int groups = H >> 7, chunks = H >> 6;
     const int gb = warp * groups / nwarps;
     const uint4* qp = jb.gq + (size_t)r * chunks * 32 + lane;
+    const uint2* hp = jb.gh + (size_t)r * chunks * 32 + lane;  // (6-bit experts)
     const __half* sp = jb.gs + (size_t)r * groups * 16;
     const uint4* xr[NT];
 #pragma unroll
@@ -5021,14 +5022,21 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
     for (int j = 0; j < NT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
     constexpr int GW = groups / 4;
     uint4 wv[GW][2];
+    uint2 hv[GW][2];
     float sgv[GW][2];
 #pragma unroll
     for (int a2 = 0; a2 < GW; a2++) {
         const int gi = gb + a2;
         wv[a2][0] = __ldg(qp + (size_t)(2 * gi) * 32);
         wv[a2][1] = __ldg(qp + (size_t)(2 * gi + 1) * 32);
-        sgv[a2][0] = __half2float(sp[gi * 16 + g]) * kXhScale;
-        sgv[a2][1] = __half2float(sp[gi * 16 + g + 8]) * kXhScale;
+        if constexpr (kExpertBits == 6) {
+            hv[a2][0] = __ldg(hp + (size_t)(2 * gi) * 32);
+            hv[a2][1] = __ldg(hp + (size_t)(2 * gi + 1) * 32);
+        } else {
+            hv[a2][0] = hv[a2][1] = make_uint2(0u, 0u);
+        }
+        sgv[a2][0] = __half2float(sp[gi * 16 + g]) * (kXhScale * kW6Scale);
+        sgv[a2][1] = __half2float(sp[gi * 16 + g + 8]) * (kXhScale * kW6Scale);
     }
 #pragma unroll
     for (int a2 = 0; a2 < GW; a2++) {
@@ -5039,6 +5047,7 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
         for (int c = 0; c < 2; c++) {
             const int ch = 2 * gi + c;
             const uint4 wc = c ? w1 : w0;
+            const uint2 hc = hv[a2][c];
             uint32_t hacc[NT][2];
             uint4 b0[NT], b1[NT];
 #pragma unroll
@@ -5050,7 +5059,7 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
 #pragma unroll
             for (int q = 0; q < 4; q++) {
                 uint32_t a[4];
-                xh_dequant(words[q], a);
+                xh_dequant_w(words[q], q, hc, a);
 #pragma unroll
                 for (int j = 0; j < NT; j++) {
                     if (j < nt) {
@@ -5110,18 +5119,20 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
     Acc (*sa)[16] = sacc[warp];
     // software pipeline: the next job's weights, scales, row count, first-tile rows and activations are loaded while
     // this one computes (the activation slot g is read even past the count: those MMA columns are discarded)
-    struct Pre { uint4 w0, w1, b[4]; float s0, s8; int cnt, r0, r1; };
+    struct Pre { uint4 w0, w1, b[4]; uint2 h0, h1; float s0, s8; int cnt, r0, r1; };
     auto load = [&](int jj, Pre& p) {
         const MoeJob jb = jobs[jj];
         const uint4* qp = jb.dq + (size_t)r * 2 * 32 + lane;
         p.w0 = __ldg(qp); p.w1 = __ldg(qp + 32);
-        p.s0 = __half2float(jb.ds[r * 16 + g]) * kXhScale; p.s8 = __half2float(jb.ds[r * 16 + g + 8]) * kXhScale;
+        if constexpr (kExpertBits == 6) { const uint2* hq = jb.dh + (size_t)r * 2 * 32 + lane; p.h0 = __ldg(hq); p.h1 = __ldg(hq + 32); }
+        else p.h0 = p.h1 = make_uint2(0u, 0u);
+        p.s0 = __half2float(jb.ds[r * 16 + g]) * (kXhScale * kW6Scale); p.s8 = __half2float(jb.ds[r * 16 + g + 8]) * (kXhScale * kW6Scale);
         const int* rl = jrow + jj * (MAXM + 1);
         p.cnt = rl[0]; p.r0 = rl[1 + 2 * t4]; p.r1 = rl[2 + 2 * t4];
         const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + g) * GRP + t4 * 16);
         p.b[0] = xr[0]; p.b[1] = xr[1]; p.b[2] = xr[8]; p.b[3] = xr[9];
     };
-    auto tile = [&](const uint4& w0, const uint4& w1, float sg, float sg8, const uint4* bb4, int cnt, int t0, int row0, int row1) {
+    auto tile = [&](const uint4& w0, const uint4& w1, const uint2& h0, const uint2& h1, float sg, float sg8, const uint4* bb4, int cnt, int t0, int row0, int row1) {
         const int n0 = t0 + 2 * t4, n1 = n0 + 1;
         if (n0 >= cnt) row0 = -1;
         if (n1 >= cnt) row1 = -1;
@@ -5133,13 +5144,14 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
 #pragma unroll
         for (int c = 0; c < 2; c++) {
             const uint4 wc = c ? w1 : w0;
+            const uint2 hc = c ? h1 : h0;
             uint32_t hacc[2] = {0u, 0u};
             const uint4 b0 = bb4[c * 2], b1 = bb4[c * 2 + 1];
             const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
 #pragma unroll
             for (int q = 0; q < 4; q++) {
                 uint32_t a[4];
-                xh_dequant(words[q], a);
+                xh_dequant_w(words[q], q, hc, a);
                 const uint4& bb = (q >> 1) ? b1 : b0;
                 xh_mma(hacc, a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
             }
@@ -5154,14 +5166,14 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
     for (int jj = jb0; jj < jb1; jj++) {
         cur = nxt;
         if (jj + 1 < jb1) load(jj + 1, nxt);
-        tile(cur.w0, cur.w1, cur.s0, cur.s8, cur.b, cur.cnt, 0, cur.r0, cur.r1);
+        tile(cur.w0, cur.w1, cur.h0, cur.h1, cur.s0, cur.s8, cur.b, cur.cnt, 0, cur.r0, cur.r1);
         for (int t0 = 8; t0 < cur.cnt; t0 += 8) {  // further tiles (shared expert, popular experts): direct loads
             const int* rl = jrow + jj * (MAXM + 1);
             const int sl = t0 + g < cur.cnt ? t0 + g : 0;
             const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + sl) * GRP + t4 * 16);
             uint4 bb4[4] = {xr[0], xr[1], xr[8], xr[9]};
             const int n0 = t0 + 2 * t4;
-            tile(cur.w0, cur.w1, cur.s0, cur.s8, bb4, cur.cnt, t0, n0 < cur.cnt ? rl[1 + n0] : -1, n0 + 1 < cur.cnt ? rl[2 + n0] : -1);
+            tile(cur.w0, cur.w1, cur.h0, cur.h1, cur.s0, cur.s8, bb4, cur.cnt, t0, n0 < cur.cnt ? rl[1 + n0] : -1, n0 + 1 < cur.cnt ? rl[2 + n0] : -1);
         }
     }
     if (FX && nf != 0.f) nfb = nf;
@@ -6284,10 +6296,13 @@ __global__ void __launch_bounds__(128) k_moe_dn_pf(const PfJob* __restrict__ job
                 const int r = rb + tt;
                 const uint4* qp = pj.w.dq + (size_t)r * 2 * 32 + lane;
                 const uint4 w0 = __ldg(qp), w1 = __ldg(qp + 32);
-                const float sg = __half2float(pj.w.ds[r * 16 + g]) * kXhScale, sg8 = __half2float(pj.w.ds[r * 16 + g + 8]) * kXhScale;
+                uint2 h0 = make_uint2(0u, 0u), h1 = h0;  // (6-bit experts: the high bits)
+                if constexpr (kExpertBits == 6) { const uint2* hq = pj.w.dh + (size_t)r * 2 * 32 + lane; h0 = __ldg(hq); h1 = __ldg(hq + 32); }
+                const float sg = __half2float(pj.w.ds[r * 16 + g]) * (kXhScale * kW6Scale), sg8 = __half2float(pj.w.ds[r * 16 + g + 8]) * (kXhScale * kW6Scale);
 #pragma unroll
                 for (int c = 0; c < 2; c++) {
                     const uint4 wc = c ? w1 : w0;
+                    const uint2 hc = c ? h1 : h0;
                     uint32_t hacc[NT][2];
 #pragma unroll
                     for (int j = 0; j < NT; j++) hacc[j][0] = hacc[j][1] = 0u;
@@ -6295,7 +6310,7 @@ __global__ void __launch_bounds__(128) k_moe_dn_pf(const PfJob* __restrict__ job
 #pragma unroll
                     for (int q = 0; q < 4; q++) {
                         uint32_t a[4];
-                        xh_dequant(words[q], a);
+                        xh_dequant_w(words[q], q, hc, a);
 #pragma unroll
                         for (int j = 0; j < NT; j++) {
                             if (8 * j >= m) break;

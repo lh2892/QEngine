@@ -4937,10 +4937,6 @@ void Worker::shared8(Layer& L, int m) {
 }
 
 void Worker::moe_routed(Layer& L, int m) {
-    if constexpr (kExpertBits == 6) {  // prototype: only k_moe_gu / k_moe_dn read 6-bit groups
-        static const int g0 = env_int("FLASH_MOE_G", 9);
-        CHECK(!pf_ && g0 == 0, "flash: the 6-bit expert build runs only the decode MoE kernels: FLASH_PF=0 and FLASH_MOE_G=0");
-    }
     static const int pfx = env_int("FLASH_PFX", 0);
     if (pf_ && !(pfx & 2)) {  // prefill: router GEMM, per-expert row lists, each expert group read once for its rows
         int ns = 4;

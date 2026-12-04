@@ -163,6 +163,10 @@ class Profile:
         self.defaults = dict(FAMILIES[self.family])
         if self.model_type.startswith("qwen4_moe"):
             self.defaults.update(QWEN4_35B)
+            # 6-bit experts (tools/convert_flash_next.py --expert-bits 6: weight_hi tensors): the 6-bit build
+            idx = _load(os.path.join(model_dir, "model.safetensors.index.json")).get("weight_map") or {}
+            if any(k.endswith(".weight_hi") for k in idx):
+                self.defaults["lib"] = "build/libqflash35w6.so"
 
     @property
     def is_glm(self):
