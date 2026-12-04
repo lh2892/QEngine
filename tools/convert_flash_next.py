@@ -576,10 +576,17 @@ def conv_base(args):
 
 
 def qengine_config(cfg, a, keep16, int8):
-    """the source config.json with AutoRound's quantization_config replaced by a description of these files.
-    quant_method "qengine": descriptive only (no loader should claim it; QEngine itself reads the formats from the
-    tensors), every quantised tensor class with its storage, scale dtype and layout"""
-    cfg.pop("quantization_config", None)
+    """the source config.json with its quantization_config (AutoRound's, or none for a BF16 source) replaced by a
+    description of these files. quant_method "qengine": descriptive only (no loader should claim it; QEngine itself
+    reads the formats from the tensors), every quantised tensor class with its storage, scale dtype and layout.
+    Follows the conversion: source (AutoRound repack / RTN of a BF16 source / linked GPTQ), --expert-bits,
+    --shared-bf16 and the model's sizes (experts, n-gram row width)."""
+    src_q = cfg.pop("quantization_config", None)
+    bits = getattr(a, "expert_bits", 4)
+    shared16 = bool(getattr(a, "shared_bf16", False))
+    t = cfg.get("text_config") or cfg
+    ne, hid = t.get("num_experts", NE), t.get("hidden_size", H)
+    ng_w = hid // 16  # n-gram row: hidden / 16 int8 values (Flash-Next 160, Qwen4-35B 128) + an fp16 scale
     old_id = None
     try:
         old_id = json.load(open(os.path.join(a.dst, "config.json"))).get("qengine_checkpoint")
@@ -595,27 +602,39 @@ def qengine_config(cfg, a, keep16, int8):
     gdn = [c for c in ("in_proj_qkv", "in_proj_z", "out_proj")]
     dense4 = [c for c in ("linear_attn." + g for g in gdn) if c.split(".")[-1] not in keep16 + int8]
     ple4 = ["ple.key_proj", "ple.value_proj"]
+    if a.experts_gptq:
+        experts = "linked per-layer files from " + os.path.basename(os.path.normpath(a.experts_gptq))
+    elif src_q:
+        experts = "Intel AutoRound INT4, lossless repack"
+    else:
+        experts = f"RTN {bits}-bit g128 from the BF16 checkpoint (per-group clip search, fp16 scales)"
+    shared = ("BF16 in the files, INT8 g128 at load (trunk); the MTP block's copy at the expert width" if shared16
+              else f"{bits}-bit g128 groups like the routed experts (trunk and MTP block)")
     cfg["qengine_quant"] = {
-        "experts": ("linked per-layer files from " + os.path.basename(os.path.normpath(a.experts_gptq))) if a.experts_gptq
-                   else "Intel AutoRound INT4, lossless repack",
-        ("dense_gptq_int4" if a.dense_gptq else "dense_rtn_int4"): dense4 + ple4 + ["mlp.shared_expert"],
+        "experts": experts,
+        "expert_bits": bits,
+        "shared_expert": shared,
+        ("dense_gptq_int4" if a.dense_gptq else "dense_rtn_int4"): dense4 + ple4,
         "int8_g128": ["linear_attn." + c for c in int8],
         "bf16_in_files_int8_at_load": ["linear_attn." + c for c in keep16] +
                                       ["self_attn.q/k/v/o_proj", "lm_head", "mlp.gate (router)", "hyper_connection mix matrices",
                                        "mtp self_attn / fc (BF16 copies in mtp.safetensors)"],
         "bf16": "embed_tokens, norms, gates, linear_attn in_proj_a/b / conv1d / A_log / dt_bias, indexer, vision",
-        "ngram_table": "ngram_int8.safetensors: per row 160 x int8 then an fp16 scale (x = q * scale)",
+        "ngram_table": f"ngram_int8.safetensors: per row {ng_w} x int8 then an fp16 scale (x = q * scale)",
     }
-    g = lambda bits, sdt: {"num_bits": bits, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128,
-                           "dynamic": False, "scale_dtype": sdt}
+    g = lambda nb, sdt: {"num_bits": nb, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128,
+                         "dynamic": False, "scale_dtype": sdt}
+    # 4-bit: weight_packed int32 [.., N, K/8], u = q + 8, LSB first; 6 / 8-bit: u = q + 2^(bits-1), its low nibbles in
+    # weight_packed and its high bits (u >> 4) as nibbles in weight_hi, both int32 [.., N, K/8]
+    pk = ("int32 [{p}N, K/8] (u = q + 8, LSB first)" if bits == 4 else
+          "u = q + " + str(2 ** (bits - 1)) + ": weight_packed int32 [{p}N, K/8] (low nibbles of u, LSB first) + weight_hi "
+          "int32 [{p}N, K/8] (u >> 4, one nibble each)")
     groups = {
-        "int4_experts": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.experts\\.(gate_up|down)_proj$"],
-                         "weights": g(4, "float16"),
-                         "layout": "512 experts stacked per layer: int32 [512, N, K/8] (u = q + 8, LSB first) + fp16 scales "
-                                   "[512, N, K/128]; gate_up = gate rows then up rows"},
-        "int4_shared_expert": {"targets": ["re:.*\\.mlp\\.shared_expert\\.(gate_up|down)_proj$"], "weights": g(4, "float16"),
-                               "layout": "int32 [N, K/8] + fp16 scales [N, K/128]; gate_up = gate rows then up rows "
-                                         "(trunk and MTP block)"},
+        f"int{bits}_experts": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.experts\\.(gate_up|down)_proj$",
+                                           "re:mtp\\.layers\\.0\\.mlp\\.experts\\.(gate_up|down)_proj$"],
+                               "weights": g(bits, "float16"),
+                               "layout": f"{ne} experts stacked per layer: " + pk.format(p=f"{ne}, ") + " + fp16 scales "
+                                         f"[{ne}, N, K/128]; gate_up = gate rows then up rows (MTP block: mtp-int4.safetensors)"},
         "int4_dense": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.(" + "|".join(c.replace(".", "\\.") for c in dense4 + ple4) + ")$"],
                        "weights": g(4, "bfloat16"), "layout": "int32 [N, K/8] (u = q + 8, LSB first) + bf16 scales [N, K/128]"},
         "int4_mtp": {"targets": ["re:mtp\\.(layers\\.0\\.self_attn\\.(q|k|v|o)_proj|fc_embedding|fc_hidden)$"], "weights": g(4, "bfloat16"),
@@ -624,8 +643,18 @@ def qengine_config(cfg, a, keep16, int8):
         "int8_ngram": {"targets": ["re:.*\\.ple_embedding\\.ngram_q8\\.shard_\\d+$"],
                        "weights": {"num_bits": 8, "type": "int", "symmetric": True, "strategy": "channel", "dynamic": False,
                                    "scale_dtype": "float16"},
-                       "layout": "uint8 rows of 162 bytes: 160 x int8 then the row's fp16 scale"},
+                       "layout": f"uint8 rows of {ng_w + 2} bytes: {ng_w} x int8 then the row's fp16 scale"},
     }
+    sh_t = ["re:.*\\.mlp\\.shared_expert\\.(gate_up|down)_proj$"]
+    if shared16:  # trunk BF16 (INT8 at load): only the MTP block's shared expert is quantised in the files
+        groups[f"int{bits}_shared_expert"] = {"targets": ["re:mtp\\.layers\\.0\\.mlp\\.shared_expert\\.(gate_up|down)_proj$"],
+                                              "weights": g(bits, "float16"),
+                                              "layout": pk.format(p="") + " + fp16 scales [N, K/128]; gate_up = gate rows then "
+                                                        "up rows (mtp-int4.safetensors; the trunk's shared experts are BF16)"}
+    else:
+        groups[f"int{bits}_shared_expert"] = {"targets": sh_t, "weights": g(bits, "float16"),
+                                              "layout": pk.format(p="") + " + fp16 scales [N, K/128]; gate_up = gate rows then "
+                                                        "up rows (trunk and MTP block)"}
     if int8:
         groups["int8_gdn"] = {"targets": ["re:.*\\.linear_attn\\.(" + "|".join(int8) + ")$"], "weights": g(8, "bfloat16"),
                               "layout": "int8 [N, K] (levels -127..127) + bf16 scales [N, K/128]"}
@@ -635,7 +664,8 @@ def qengine_config(cfg, a, keep16, int8):
                 "tensors; group naming follows compressed-tensors where it fits",
         "config_groups": groups,
         "ignore": ["lm_head", "re:.*\\.self_attn\\.(q|k|v|o)_proj$", "re:.*hyper_connection.*", "re:.*\\.mlp\\.gate$",
-                   "re:.*embed_tokens$"],
+                   "re:.*embed_tokens$"] + (["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.shared_expert\\.(gate|up|down)_proj$"]
+                                            if shared16 else []),
     }
     return cfg
 
