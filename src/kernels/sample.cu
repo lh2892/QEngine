@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cfloat>
+#include <climits>
 
 #include "../common.h"
 #include "sample.cuh"
@@ -67,86 +68,117 @@ __global__ void __launch_bounds__(kSelThreads) topk_kernel(const float* __restri
 }
 
 // Split top-k (topk_local_split): a row's vocabulary slice in kSplitN contiguous chunks, one block of 256 threads per
-// (chunk, row): per-thread top-4 over a strided part of the chunk, bitonic sort of the block's 1024 candidates, its best
-// kTopK -> tmp; then one block per row sorts the kSplitN x kTopK chunk winners. 16 x 1024 candidates per row (the
-// one-block kernel keeps 4096), grid 16 x m instead of m: the single-sequence decode head's 3 rows over a 124K-row
-// slice (Qwen4-35B, 2 cards) took 83 us in topk_kernel.
-constexpr int kSplitN = 16, kSplitThreads = 256, kSplitCand = kPerThread * kSplitThreads;
-static_assert(kSplitN * kTopK == 1024 && kSplitCand == 1024, "topk split sizes");
+// (chunk, row): per-thread top-4 over a strided part of the chunk (as topk_kernel), each warp merges its 32 sorted lists
+// into its best kTopK, warp 0 merges the 8 warp lists into the chunk's best kTopK -> tmp; then one block per row merges
+// the kSplitN chunk lists. Merges take the best of the list heads kTopK times (one warp, shuffles; no block-wide sort),
+// in a total order: value, then token index, then list: the result is the pool's top kTopK in that order, whatever
+// the split. Pool: 32 x 1024 candidates per row (topk_kernel: 4096); grid 32 x m instead of m (Qwen4-35B decode head,
+// 3 rows over a 124K-row slice on 2 cards: topk_kernel 83 us).
+constexpr int kSplitN = 32, kSplitThreads = 256, kSplitWarps = kSplitThreads / 32;
+static_assert(kSplitN <= 32 && kSplitWarps <= 32, "topk split: one list per lane in the merges");
 
-template <int N, int T>
-__device__ __forceinline__ void bitonic_desc(float* sv, int* si, int tid) {
-    for (int size = 2; size <= N; size <<= 1) {
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            for (int i = tid; i < N / 2; i += T) {
-                const int lo = 2 * i - (i & (stride - 1));
-                const int hi = lo + stride;
-                const bool desc = (lo & size) == 0;
-                const float a = sv[lo], b = sv[hi];
-                if ((a < b) == desc) {
-                    sv[lo] = b; sv[hi] = a;
-                    const int t = si[lo]; si[lo] = si[hi]; si[hi] = t;
-                }
-            }
-            __syncthreads();
+__device__ __forceinline__ bool tk_before(float a, int ai, int as, float b, int bi, int bs) {
+    return a > b || (a == b && (ai < bi || (ai == bi && as < bs)));
+}
+// one warp: the best kTopK entries of nl sorted lists (list l: lv[l * ld + h], li[l * ld + h], h < len; lane l holds
+// list l's head) -> ov / oi[n] (lane 0 writes). Lists are sorted in tk_before order (src = list number).
+__device__ __forceinline__ void tk_warp_merge(const float* lv, const int* li, int nl, int ld, int len, float* ov, int* oi) {
+    const int lane = threadIdx.x & 31;
+    int h = 0;
+    bool has = lane < nl && len > 0;
+    float cv = has ? lv[lane * ld] : -INFINITY;
+    int ci = has ? li[lane * ld] : INT_MAX;
+    for (int n = 0; n < kTopK; n++) {
+        float bv = cv;
+        int bi = ci, bs = has ? lane : INT_MAX;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float xv = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int xi = __shfl_xor_sync(0xffffffffu, bi, o), xs = __shfl_xor_sync(0xffffffffu, bs, o);
+            if (tk_before(xv, xi, xs, bv, bi, bs)) { bv = xv; bi = xi; bs = xs; }
+        }
+        if (lane == 0) {
+            const bool ok = bs != INT_MAX;  // (fewer than kTopK entries in all: placeholders, as topk_kernel's)
+            ov[n] = ok ? bv : -FLT_MAX;
+            oi[n] = ok ? bi : 0;
+        }
+        if (lane == bs) {
+            if (++h < len) { cv = lv[lane * ld + h]; ci = li[lane * ld + h]; }
+            else { has = false; cv = -INFINITY; ci = INT_MAX; }
         }
     }
 }
 
 __global__ void __launch_bounds__(kSplitThreads) topk_split1_kernel(const float* __restrict__ logits, int v, int chunk,
                                                                      float* __restrict__ tmp) {
-    __shared__ float sv[kSplitCand];
-    __shared__ int si[kSplitCand];
-    const int b = blockIdx.x, mi = blockIdx.y, tid = threadIdx.x;
+    __shared__ float tv[kSplitThreads * kPerThread];
+    __shared__ int ti[kSplitThreads * kPerThread];
+    __shared__ float wv[kSplitWarps][kTopK];
+    __shared__ int wi[kSplitWarps][kTopK];
+    __shared__ float cv[kTopK];
+    __shared__ int ci[kTopK];
+    const int b = blockIdx.x, mi = blockIdx.y, tid = threadIdx.x, warp = tid >> 5;
     const float* row = logits + (size_t)mi * v;
     const int c1 = min(v, (b + 1) * chunk);
     float bv[kPerThread];
     int bi[kPerThread];
 #pragma unroll
     for (int j = 0; j < kPerThread; j++) { bv[j] = -FLT_MAX; bi[j] = 0; }
-    for (int i = b * chunk + tid; i < c1; i += kSplitThreads) {
-        float x = row[i];
-        int xi = i;
-        if (x <= bv[kPerThread - 1]) continue;
+    constexpr int U = 4;  // loads in flight per thread
+    for (int i0 = b * chunk + tid; i0 < c1; i0 += U * kSplitThreads) {
+        float xs[U];
 #pragma unroll
-        for (int j = 0; j < kPerThread; j++) {
-            if (x > bv[j]) {
-                const float tv = bv[j]; const int ti = bi[j];
-                bv[j] = x; bi[j] = xi;
-                x = tv; xi = ti;
+        for (int u = 0; u < U; u++) { const int i = i0 + u * kSplitThreads; xs[u] = i < c1 ? row[i] : -FLT_MAX; }
+#pragma unroll
+        for (int u = 0; u < U; u++) {  // ascending index: equal values keep the lower index first
+            float x = xs[u];
+            int xi = i0 + u * kSplitThreads;
+            if (x <= bv[kPerThread - 1]) continue;
+#pragma unroll
+            for (int j = 0; j < kPerThread; j++) {
+                if (x > bv[j]) {
+                    const float t = bv[j]; const int t2 = bi[j];
+                    bv[j] = x; bi[j] = xi;
+                    x = t; xi = t2;
+                }
             }
         }
     }
 #pragma unroll
-    for (int j = 0; j < kPerThread; j++) {
-        sv[tid * kPerThread + j] = bv[j];
-        si[tid * kPerThread + j] = bi[j];
-    }
+    for (int j = 0; j < kPerThread; j++) { tv[tid * kPerThread + j] = bv[j]; ti[tid * kPerThread + j] = bi[j]; }
+    __syncwarp();
+    tk_warp_merge(tv + warp * 32 * kPerThread, ti + warp * 32 * kPerThread, 32, kPerThread, kPerThread, wv[warp], wi[warp]);
     __syncthreads();
-    bitonic_desc<kSplitCand, kSplitThreads>(sv, si, tid);
-    if (tid < kTopK) {
-        float* o = tmp + (((size_t)mi * kSplitN + b) * kTopK + tid) * 2;
-        o[0] = sv[tid];
-        o[1] = __int_as_float(si[tid]);
+    if (warp == 0) {
+        tk_warp_merge(&wv[0][0], &wi[0][0], kSplitWarps, kTopK, kTopK, cv, ci);
+        __syncwarp();
+        for (int n = tid; n < kTopK; n += 32) {
+            float* o = tmp + (((size_t)mi * kSplitN + b) * kTopK + n) * 2;
+            o[0] = cv[n];
+            o[1] = __int_as_float(ci[n]);
+        }
     }
 }
 
-__global__ void __launch_bounds__(kSplitN * kTopK / 2) topk_split2_kernel(const float* __restrict__ tmp, int off,
-                                                                          float* __restrict__ pairs) {
-    constexpr int N = kSplitN * kTopK, T = N / 2;
+__global__ void __launch_bounds__(256) topk_split2_kernel(const float* __restrict__ tmp, int off, float* __restrict__ pairs) {
+    constexpr int N = kSplitN * kTopK;
     __shared__ float sv[N];
     __shared__ int si[N];
+    __shared__ float cv[kTopK];
+    __shared__ int ci[kTopK];
     const int mi = blockIdx.x, tid = threadIdx.x;
-    for (int i = tid; i < N; i += T) {
-        const float* p = tmp + ((size_t)mi * N + i) * 2;
-        sv[i] = p[0];
-        si[i] = __float_as_int(p[1]);
+    for (int i = tid; i < N; i += blockDim.x) {
+        const float2 p = reinterpret_cast<const float2*>(tmp)[(size_t)mi * N + i];
+        sv[i] = p.x;
+        si[i] = __float_as_int(p.y);
     }
     __syncthreads();
-    bitonic_desc<N, T>(sv, si, tid);
-    if (tid < kTopK) {
-        pairs[((size_t)mi * kTopK + tid) * 2] = sv[tid];
-        pairs[((size_t)mi * kTopK + tid) * 2 + 1] = __int_as_float(si[tid] + off);
+    if (tid >= 32) return;
+    tk_warp_merge(sv, si, kSplitN, kTopK, kTopK, cv, ci);
+    __syncwarp();
+    for (int n = tid; n < kTopK; n += 32) {
+        pairs[((size_t)mi * kTopK + n) * 2] = cv[n];
+        pairs[((size_t)mi * kTopK + n) * 2 + 1] = __int_as_float(ci[n] + off);
     }
 }
 
@@ -687,7 +719,7 @@ size_t topk_split_tmp_bytes(int m) { return (size_t)m * kSplitN * kTopK * 2 * si
 void topk_local_split(const float* logits, int v, int m, int vocab_off, float* pairs, float* tmp, cudaStream_t st) {
     const int chunk = (v + kSplitN - 1) / kSplitN;
     topk_split1_kernel<<<dim3(kSplitN, m), kSplitThreads, 0, st>>>(logits, v, chunk, tmp);
-    topk_split2_kernel<<<m, kSplitN * kTopK / 2, 0, st>>>(tmp, vocab_off, pairs);
+    topk_split2_kernel<<<m, 256, 0, st>>>(tmp, vocab_off, pairs);
 }
 
 void sample_rows_slots(const float* gathered, int ngpu, int m, SampleParams* base, const int* rowslot,
