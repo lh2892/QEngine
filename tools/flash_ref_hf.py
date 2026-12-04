@@ -127,7 +127,7 @@ def _quant_layer(m, i, qk):
     _quant_hc(m.mlp_hyper_connection, True)
 
 
-class _ShardEmbeddingQ8(_ShardEmbedding):
+class _ShardEmbeddingQ8:
     """the INT8 n-gram table (ngram_int8.safetensors: U8 rows of dim int8 + fp16 scale), decoded as the engine does
     (bf16(q * scale))"""
     def __init__(self, ck, prefix):
