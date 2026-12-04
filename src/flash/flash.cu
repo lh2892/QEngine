@@ -526,7 +526,12 @@ std::vector<Plan> make_plan(int ngpu, const std::vector<double>& wts) {
     // hold 4 ranks, k_idx_select gathers kMaxTp ranks' keys)
     if (ngpu < 1 || ngpu > kMaxTp || (int)wts.size() != ngpu)
         throw std::runtime_error("flash: 1 (pipeline stage), 2 to 4 tensor-parallel ranks and as many expert-group weights expected");
-    static_assert(NQ % 6 == 0 && LNV % 6 == 0 && LNV % LNK == 0, "head splits over 2 and 3 cards");
+    static_assert(NQ % 2 == 0 && LNV % 2 == 0 && LNV % LNK == 0, "head splits over 2 cards");
+    static_assert(!kModel.tp3 || (NQ % 6 == 0 && LNV % 6 == 0), "head splits over 3 cards");
+    // Qwen4-35B-A3B: 16 q heads / 32 DeltaNet value heads do not split over 3 ranks (3 cards: FLASH_PAR=pp)
+    if (ngpu == 3 && !kModel.tp3)
+        throw std::runtime_error(std::string("flash: ") + kModel.name + " runs tensor-parallel on 2 or 4 cards (its heads do "
+                                 "not split over 3); 3 cards: FLASH_PAR=pp");
     static_assert(NQ % 4 == 0 && LNV % 4 == 0 && (LNV / 4) % (LNV / LNK) == 0, "head splits over 4 cards (whole key heads per card)");
     // expert groups (e * 5 + g, e = 0..512 with 512 the shared expert) spread by a largest-deficit interleave in
     // proportion to the weights: consecutive groups of one expert land on different cards (per-token balance)
