@@ -58,6 +58,7 @@ class _ShardEmbedding:
         t0 = ck.get(prefix + "shard_0.weight")
         self.rows, self.dim = t0.shape
         self.cache = {}
+        self.weight = torch.empty(0, dtype=torch.bfloat16)  # the HF forward reads ngram_embedding.weight.device
 
     def __call__(self, ids):
         torch = self.torch
@@ -98,7 +99,9 @@ def run_ref(a):
     for i, layer in enumerate(layers):
         if getattr(layer, "ple", None) is not None:
             ngram_pre = f"model.language_model.layers.{i}.ple.ple_embedding.ngram_embedding."
-            layer.ple.ple_embedding.ngram_embedding = _ShardEmbedding(ck, ngram_pre)
+            emb = layer.ple.ple_embedding
+            del emb._modules["ngram_embedding"]  # a plain attribute: not an nn.Module, not moved by .to()
+            object.__setattr__(emb, "ngram_embedding", _ShardEmbedding(ck, ngram_pre))
     res = [None] * len(layers)
 
     def pre(i):
