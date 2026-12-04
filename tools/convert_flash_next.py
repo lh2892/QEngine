@@ -673,6 +673,9 @@ def main():
                     "g128 on its dense row kernels instead of INT4 groups; the MTP block keeps its INT4 copy)")
     ap.add_argument("--experts-gptq", default="", help="dir of experts_L<l>.safetensors (qfn_gptq.py experts): calibrated "
                     "GPTQ INT4 routed experts from the BF16 checkpoint instead of the AutoRound repack")
+    ap.add_argument("--token-rank", default="", help="token_rank.bin to copy into DST (MTP draft vocabulary: the draft head "
+                    "reads its first 65536 ids). Same tokenizer required: Flash-Next's file fits Qwen4-35B (identical "
+                    "vocab and merges); without it the drafts read the whole 248K-row lm_head")
     a = ap.parse_args()
     global NE, H, I, NL, NG_ROWS
     os.environ["QE_CONV_SRC_CONFIG"] = os.path.abspath(os.path.join(a.src, "config.json"))
@@ -737,11 +740,20 @@ def main():
         if os.path.exists(os.path.join(a.src, fn)):
             shutil.copy(os.path.join(a.src, fn), os.path.join(a.dst, fn))
     # the AutoRound repo ships the 27B tokenizer.json (pre-tokenizer \p{L}+ instead of Flash-Next's [\p{L}\p{M}]+):
-    # use the official one when it is in the HF cache
+    # use the official one when it is in the HF cache (Flash-Next sources only: Qwen4-35B ships its own)
     off = os.path.expanduser("~/.cache/qengine/hf/Qwen3.8-Flash-Next/tokenizer.json")
-    if os.path.exists(off):
+    src_type = json.load(open(os.path.join(a.src, "config.json"))).get("model_type")
+    if os.path.exists(off) and src_type == "qwen4_exp":
         shutil.copy(os.path.join(a.src, "tokenizer.json"), os.path.join(a.dst, "tokenizer.autoround.json"))
         shutil.copy(off, os.path.join(a.dst, "tokenizer.json"))
+    if a.token_rank:  # MTP draft vocabulary (the engine reads DST/token_rank.bin; tools/draft_vocab.py builds one)
+        raw = open(a.token_rank, "rb").read()
+        tr = torch.frombuffer(bytearray(raw[:len(raw) // 4 * 4]), dtype=torch.int32)
+        vocab = json.load(open(os.path.join(a.src, "config.json")))
+        vocab = (vocab.get("text_config") or vocab).get("vocab_size")
+        if not len(tr) or int(tr.min()) < 0 or (vocab and int(tr.max()) >= vocab):
+            raise SystemExit(f"--token-rank {a.token_rank}: {len(tr)} ids, vocab {vocab}: empty or out of range")
+        shutil.copy(a.token_rank, os.path.join(a.dst, "token_rank.bin"))
     cfg = qengine_config(json.load(open(os.path.join(a.src, "config.json"))), a, keep16, int8)
     cfg["qengine_expert_bits"] = a.expert_bits  # the engine build that reads this checkpoint (QE_EXPERT_BITS)
     if a.config_only:
