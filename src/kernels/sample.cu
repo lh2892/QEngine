@@ -84,13 +84,11 @@ __device__ __forceinline__ bool tk_before(float a, int ai, int as, float b, int 
 // list l's head) -> ov / oi[n] (lane 0 writes). Lists are sorted in tk_before order (src = list number).
 __device__ __forceinline__ void tk_warp_merge(const float* lv, const int* li, int nl, int ld, int len, float* ov, int* oi) {
     const int lane = threadIdx.x & 31;
-    int h = 0;
-    bool has = lane < nl && len > 0;
-    float cv = has ? lv[lane * ld] : -INFINITY;
-    int ci = has ? li[lane * ld] : INT_MAX;
+    int h = 0;  // this lane's list position (lane < nl)
     for (int n = 0; n < kTopK; n++) {
-        float bv = cv;
-        int bi = ci, bs = has ? lane : INT_MAX;
+        const bool has = lane < nl && h < len;
+        float bv = has ? lv[lane * ld + h] : -INFINITY;
+        int bi = has ? li[lane * ld + h] : INT_MAX, bs = has ? lane : INT_MAX;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             const float xv = __shfl_xor_sync(0xffffffffu, bv, o);
@@ -102,10 +100,7 @@ __device__ __forceinline__ void tk_warp_merge(const float* lv, const int* li, in
             ov[n] = ok ? bv : -FLT_MAX;
             oi[n] = ok ? bi : 0;
         }
-        if (lane == bs) {
-            if (++h < len) { cv = lv[lane * ld + h]; ci = li[lane * ld + h]; }
-            else { has = false; cv = -INFINITY; ci = INT_MAX; }
-        }
+        h += lane == bs;
     }
 }
 
