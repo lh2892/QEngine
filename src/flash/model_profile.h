@@ -9,13 +9,14 @@
 #ifndef QE_FLASH_MODEL
 #define QE_FLASH_MODEL 0
 #endif
-// routed expert weights: 4 (INT4 g128) or 6 (6-bit g128: libqflash35w6 / flash_run35w6); every MoE kernel the engine
-// launches reads both (k_moe_gu / dn, the grouped k_moe_gu_g / dn_g, the prefill k_moe_gu_q / dn_q / dn_pf)
+// routed expert weights: 4 (INT4 g128), 6 (6-bit g128: libqflash35w6 / flash_run35w6) or 8 (INT8 g128: libqflash35w8 /
+// flash_run35w8); every MoE kernel the engine launches reads them (k_moe_gu / dn, the grouped k_moe_gu_g / dn_g, the
+// prefill k_moe_gu_q / dn_q / dn_pf)
 #ifndef QE_EXPERT_BITS
 #define QE_EXPERT_BITS 4
 #endif
 constexpr int kExpertBits = QE_EXPERT_BITS;
-static_assert(kExpertBits == 4 || kExpertBits == 6, "QE_EXPERT_BITS: 4 or 6");
+static_assert(kExpertBits == 4 || kExpertBits == 6 || kExpertBits == 8, "QE_EXPERT_BITS: 4, 6 or 8");
 
 struct ModelProfile {
     const char* name;        // for messages

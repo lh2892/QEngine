@@ -31,6 +31,12 @@ inline std::string flash_check_config(const std::string& model_dir) {
         want("num_attention_heads", kModel.q_heads);
         want("linear_num_value_heads", kModel.v_heads);
         want("hc_lowrank", kModel.lowrank);
+        {  // routed expert width (tools/convert_flash_next.py --expert-bits; no key: INT4)
+            const long long eb = root.has("qengine_expert_bits") ? root["qengine_expert_bits"].i() : 4;
+            if (eb != kExpertBits)
+                bad += std::string(bad.empty() ? "" : ", ") + "qengine_expert_bits " + std::to_string(eb) + " (built for " +
+                       std::to_string(kExpertBits) + ": the 6- / 8-bit builds are libqflash35w6 / w8, flash_run35w6 / w8)";
+        }
         if (bad.empty()) return "";
         const std::string mt = root.has("model_type") ? root["model_type"].str : "?";
         return "config.json (" + mt + ") does not match this build (" + kModel.name + ", " + kModel.model_type +

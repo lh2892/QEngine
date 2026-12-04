@@ -317,8 +317,8 @@ def conv_layer(args):
         assert tuple(gu.shape) == (NE, 2 * I, H) and tuple(dn.shape) == (NE, H, I), \
             ("fused experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
         errs = {"gate_proj": [], "up_proj": [], "down_proj": []}
-        gu_h = torch.empty_like(gu_q) if bits == 6 else None  # 6-bit: the high bits (weight_hi)
-        dn_h = torch.empty_like(dn_q) if bits == 6 else None
+        gu_h = torch.empty_like(gu_q) if bits > 4 else None  # 6-bit: the high bits (weight_hi)
+        dn_h = torch.empty_like(dn_q) if bits > 4 else None
         for e in range(NE):
             for nm, w, qd, sd, hd, r0 in (("gate_proj", gu[e, :I], gu_q, gu_s, gu_h, 0), ("up_proj", gu[e, I:], gu_q, gu_s, gu_h, I),
                                           ("down_proj", dn[e], dn_q, dn_s, dn_h, 0)):
@@ -331,8 +331,8 @@ def conv_layer(args):
         for nm, v in errs.items():
             v = torch.tensor(v)
             stats[f"experts.{nm}"] = {"rel_err_mean": v.mean().item(), "rel_err_max": v.max().item()}
-        stats["experts"] = f"rtn {'6-bit' if bits == 6 else 'int4'} g128 (bf16 fused source)"
-        if bits == 6:
+        stats["experts"] = f"rtn {bits}-bit g128 (bf16 fused source)"
+        if bits > 4:
             out[pre + "mlp.experts.gate_up_proj.weight_hi"] = gu_h
             out[pre + "mlp.experts.down_proj.weight_hi"] = dn_h
         del gu, dn
@@ -382,7 +382,7 @@ def conv_layer(args):
         out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
         out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
         out[pre + "mlp.shared_expert.down_proj.weight_scale"] = sh["down_proj"][1]
-        if bits == 6:
+        if bits > 4:
             out[pre + "mlp.shared_expert.gate_up_proj.weight_hi"] = torch.cat([sh["gate_proj"][2], sh["up_proj"][2]])
             out[pre + "mlp.shared_expert.down_proj.weight_hi"] = sh["down_proj"][2]
     for k, v in dense.items():  # calibrated GDN / shared expert / PLE replace the RTN tensors of the same names
@@ -507,8 +507,8 @@ def conv_mtp(args):
             ("fused MTP experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
         part = {"gate_proj": lambda e: gu[e, :I], "up_proj": lambda e: gu[e, I:], "down_proj": lambda e: dn[e]}
         stats["mtp.experts_source"] = "fused gate_up_proj / down_proj"
-    gu_h = torch.empty_like(gu_q) if bits == 6 else None
-    dn_h = torch.empty_like(dn_q) if bits == 6 else None
+    gu_h = torch.empty_like(gu_q) if bits > 4 else None
+    dn_h = torch.empty_like(dn_q) if bits > 4 else None
     for e in range(NE):
         b = f"{pre}mlp.experts.{e}."
         for nm, qd, sd, hd, r0 in (("gate_proj", gu_q, gu_s, gu_h, 0), ("up_proj", gu_q, gu_s, gu_h, I), ("down_proj", dn_q, dn_s, dn_h, 0)):
@@ -527,7 +527,7 @@ def conv_mtp(args):
     out[pre + "mlp.experts.gate_up_proj.weight_scale"] = gu_s
     out[pre + "mlp.experts.down_proj.weight_packed"] = dn_q
     out[pre + "mlp.experts.down_proj.weight_scale"] = dn_s
-    if bits == 6:
+    if bits > 4:
         out[pre + "mlp.experts.gate_up_proj.weight_hi"] = gu_h
         out[pre + "mlp.experts.down_proj.weight_hi"] = dn_h
     sh = {}
@@ -535,7 +535,7 @@ def conv_mtp(args):
         q, qh, s, st = rtn_bits(S.get(f"{pre}mlp.shared_expert.{nm}.weight"), bits, torch.float16)
         sh[nm] = (q, s, qh)
         stats[f"mtp.shared_expert.{nm}"] = st
-    if bits == 6:
+    if bits > 4:
         out[pre + "mlp.shared_expert.gate_up_proj.weight_hi"] = torch.cat([sh["gate_proj"][2], sh["up_proj"][2]])
         out[pre + "mlp.shared_expert.down_proj.weight_hi"] = sh["down_proj"][2]
     out[pre + "mlp.shared_expert.gate_up_proj.weight_packed"] = torch.cat([sh["gate_proj"][0], sh["up_proj"][0]])
@@ -666,9 +666,9 @@ def main():
     ap.add_argument("--index-from", default="", help="checkpoint dir whose index entries for the files not written here "
                     "(base, vision, MTP, n-gram; with --skip-base / --skip-mtp) are merged into this index (server/vision.py "
                     "resolves tensors through it)")
-    ap.add_argument("--expert-bits", type=int, default=4, choices=(4, 6), help="routed experts (and the INT4-group shared "
-                    "experts, MTP included): 4 = INT4 g128; 6 = 6-bit g128 (weight_packed low nibbles + weight_hi, the "
-                    "6-bit engine build)")
+    ap.add_argument("--expert-bits", type=int, default=4, choices=(4, 6, 8), help="routed experts (and the INT4-group shared "
+                    "experts, MTP included): 4 = INT4 g128; 6 / 8 = 6- / 8-bit g128 (weight_packed low nibbles + weight_hi "
+                    "high bits as nibbles; the engine build of that width, config.json qengine_expert_bits)")
     ap.add_argument("--shared-bf16", action="store_true", help="keep the trunk's shared experts BF16 (the engine: INT8 "
                     "g128 on its dense row kernels instead of INT4 groups; the MTP block keeps its INT4 copy)")
     ap.add_argument("--experts-gptq", default="", help="dir of experts_L<l>.safetensors (qfn_gptq.py experts): calibrated "
@@ -743,6 +743,7 @@ def main():
         shutil.copy(os.path.join(a.src, "tokenizer.json"), os.path.join(a.dst, "tokenizer.autoround.json"))
         shutil.copy(off, os.path.join(a.dst, "tokenizer.json"))
     cfg = qengine_config(json.load(open(os.path.join(a.src, "config.json"))), a, keep16, int8)
+    cfg["qengine_expert_bits"] = a.expert_bits  # the engine build that reads this checkpoint (QE_EXPERT_BITS)
     if a.config_only:
         json.dump(cfg, open(os.path.join(a.dst, "config.json"), "w"), indent=1)
         print("config.json rewritten")

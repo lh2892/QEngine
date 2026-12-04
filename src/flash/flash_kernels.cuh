@@ -4753,8 +4753,8 @@ __global__ void __launch_bounds__(NE) k_route_f(const uint4* __restrict__ q, con
 // 6-bit experts: the 8 values of nibble word q (xh_dequant's order) + their high 2 bits from hw (half `hs` of the uint2
 // component: 0 for words 0 / 2, 1 for words 1 / 3) -> fp16 x2 A fragments holding q / 4 (u = q + 32: (1024 + u) / 4 -
 // 264 = (u - 32) / 4, exact), so the values stay within +-8 as INT4's and the fp16 chunk sums keep INT4's range; the
-// group scale is taken x 4 (kW6Scale)
-constexpr float kW6Scale = kExpertBits == 6 ? 4.f : 1.f;
+// group scale is taken x 4 (kW6Scale). 8-bit: (1024 + u) / 16 - 72 = (u - 128) / 16 (exact), scale x 16
+constexpr float kW6Scale = kExpertBits == 6 ? 4.f : kExpertBits == 8 ? 16.f : 1.f;
 __device__ __forceinline__ void xh_dequant6(uint32_t q, uint32_t hw, int hs, uint32_t a[4]) {
     const __half2 qtr = __halves2half2(__float2half(0.25f), __float2half(0.25f));
     const __half2 off = __halves2half2(__float2half(-264.f), __float2half(-264.f));
@@ -4766,9 +4766,21 @@ __device__ __forceinline__ void xh_dequant6(uint32_t q, uint32_t hw, int hs, uin
         a[j] = *reinterpret_cast<uint32_t*>(&h);
     }
 }
-// INT4 or 6-bit A fragments of word q (0..3) of a lane's uint4 (hv: its uint2 of high bits; unused for INT4)
-__device__ __forceinline__ void xh_dequant_w(uint32_t word, int q, uint2 hv, uint32_t a[4]) {
-    if constexpr (kExpertBits == 6) xh_dequant6(word, q < 2 ? hv.x : hv.y, q & 1, a);
+// 8-bit experts: nibble word q and its high-nibble word hq (the same layout) -> fp16 x2 A fragments of (u - 128) / 16
+__device__ __forceinline__ void xh_dequant8(uint32_t q, uint32_t hq, uint32_t a[4]) {
+    const __half2 s16 = __halves2half2(__float2half(0.0625f), __float2half(0.0625f));
+    const __half2 off = __halves2half2(__float2half(-72.f), __float2half(-72.f));
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        uint32_t v = ((q >> (4 * j)) & 0x000F000Fu) | (((hq >> (4 * j)) & 0x000F000Fu) << 4) | 0x64006400u;
+        __half2 h = __hfma2(*reinterpret_cast<__half2*>(&v), s16, off);
+        a[j] = *reinterpret_cast<uint32_t*>(&h);
+    }
+}
+// INT4, 6- or 8-bit A fragments of word q (0..3) of a lane's uint4 (hv: its high bits; unused for INT4)
+__device__ __forceinline__ void xh_dequant_w(uint32_t word, int q, HiVec hv, uint32_t a[4]) {
+    if constexpr (kExpertBits == 8) xh_dequant8(word, q == 0 ? hv.x : q == 1 ? hv.y : q == 2 ? hv.z : hv.w, a);
+    else if constexpr (kExpertBits == 6) xh_dequant6(word, q < 2 ? hv.x : hv.y, q & 1, a);
     else xh_dequant(word, a);
 }
 // gate_up of every job: one block per (16-row tile of the group's 256 GLU-interleaved rows, job), 4 warps split
@@ -4789,7 +4801,7 @@ __global__ void __launch_bounds__(128, NT == 1 ? 8 : 0) k_moe_gu(const MoeJob* _
     constexpr int groups = H >> 7, chunks = H >> 6;
     const int gb = warp * groups / nwarps, ge = (warp + 1) * groups / nwarps;
     const uint4* qp = jb.gq + (size_t)r * chunks * 32 + lane;
-    const uint2* hp = jb.gh + (size_t)r * chunks * 32 + lane;  // (6-bit experts)
+    const HiVec* hp = jb.gh + (size_t)r * chunks * 32 + lane;  // (6-bit experts)
     const __half* sp = jb.gs + (size_t)r * groups * 16;
     const uint4* xr[NT];
 #pragma unroll
@@ -4804,18 +4816,18 @@ __global__ void __launch_bounds__(128, NT == 1 ? 8 : 0) k_moe_gu(const MoeJob* _
     // read over PCIe from host memory
     constexpr int GW = groups / 4;
     uint4 wv[GW][2];
-    uint2 hv[GW][2];
+    HiVec hv[GW][2];
     float sgv[GW][2];
 #pragma unroll
     for (int a2 = 0; a2 < GW; a2++) {
         const int gi = gb + a2;
         wv[a2][0] = __ldg(qp + (size_t)(2 * gi) * 32);
         wv[a2][1] = __ldg(qp + (size_t)(2 * gi + 1) * 32);
-        if constexpr (kExpertBits == 6) {
+        if constexpr (kExpertBits >= 6) {
             hv[a2][0] = __ldg(hp + (size_t)(2 * gi) * 32);
             hv[a2][1] = __ldg(hp + (size_t)(2 * gi + 1) * 32);
         } else {
-            hv[a2][0] = hv[a2][1] = make_uint2(0u, 0u);
+            hv[a2][0] = hv[a2][1] = HiVec{};
         }
         sgv[a2][0] = __half2float(sp[gi * 16 + g]) * (kXhScale * kW6Scale);
         sgv[a2][1] = __half2float(sp[gi * 16 + g + 8]) * (kXhScale * kW6Scale);
@@ -4829,7 +4841,7 @@ __global__ void __launch_bounds__(128, NT == 1 ? 8 : 0) k_moe_gu(const MoeJob* _
         for (int c = 0; c < 2; c++) {
             const int ch = 2 * gi + c;
             const uint4 wc = c ? w1 : w0;
-            const uint2 hc = hv[a2][c];
+            const HiVec hc = hv[a2][c];
             uint32_t hacc[NT][2];
             uint4 b0[NT], b1[NT];
 #pragma unroll
@@ -4918,30 +4930,30 @@ __global__ void __launch_bounds__(256, NT == 1 ? 2 : 0) k_moe_dn(const MoeJob* _
     for (int j = 0; j < NT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0;
     // software pipeline over the jobs: the next job's weights / scales are loaded while this one computes
     uint4 nw0 = make_uint4(0, 0, 0, 0), nw1 = nw0;
-    uint2 nh0 = make_uint2(0u, 0u), nh1 = nh0;  // (6-bit experts: the high bits)
+    HiVec nh0 = HiVec{}, nh1 = nh0;  // (6-bit experts: the high bits)
     float ns0 = 0.f, ns8 = 0.f;
     if (jb0 < jb1) {
         const MoeJob jb = jobs[jb0];
         const uint4* qp = jb.dq + (size_t)r * 2 * 32 + lane;
         nw0 = __ldg(qp); nw1 = __ldg(qp + 32);
-        if constexpr (kExpertBits == 6) { const uint2* hq = jb.dh + (size_t)r * 2 * 32 + lane; nh0 = __ldg(hq); nh1 = __ldg(hq + 32); }
+        if constexpr (kExpertBits >= 6) { const HiVec* hq = jb.dh + (size_t)r * 2 * 32 + lane; nh0 = __ldg(hq); nh1 = __ldg(hq + 32); }
         ns0 = __half2float(jb.ds[r * 16 + g]) * (kXhScale * kW6Scale); ns8 = __half2float(jb.ds[r * 16 + g + 8]) * (kXhScale * kW6Scale);
     }
     for (int jj = jb0; jj < jb1; jj++) {
         const uint4 w0 = nw0, w1 = nw1;
-        const uint2 h0 = nh0, h1 = nh1;
+        const HiVec h0 = nh0, h1 = nh1;
         const float sg = ns0, sg8 = ns8;
         if (jj + 1 < jb1) {
             const MoeJob jn = jobs[jj + 1];
             const uint4* qn = jn.dq + (size_t)r * 2 * 32 + lane;
             nw0 = __ldg(qn); nw1 = __ldg(qn + 32);
-            if constexpr (kExpertBits == 6) { const uint2* hn = jn.dh + (size_t)r * 2 * 32 + lane; nh0 = __ldg(hn); nh1 = __ldg(hn + 32); }
+            if constexpr (kExpertBits >= 6) { const HiVec* hn = jn.dh + (size_t)r * 2 * 32 + lane; nh0 = __ldg(hn); nh1 = __ldg(hn + 32); }
             ns0 = __half2float(jn.ds[r * 16 + g]) * (kXhScale * kW6Scale); ns8 = __half2float(jn.ds[r * 16 + g + 8]) * (kXhScale * kW6Scale);
         }
 #pragma unroll
         for (int c = 0; c < 2; c++) {
             const uint4 wc = c ? w1 : w0;
-            const uint2 hc = c ? h1 : h0;
+            const HiVec hc = c ? h1 : h0;
             uint32_t hacc[NT][2];
             uint4 b0[NT], b1[NT];
 #pragma unroll
@@ -5008,7 +5020,7 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
     constexpr int groups = H >> 7, chunks = H >> 6;
     const int gb = warp * groups / nwarps;
     const uint4* qp = jb.gq + (size_t)r * chunks * 32 + lane;
-    const uint2* hp = jb.gh + (size_t)r * chunks * 32 + lane;  // (6-bit experts)
+    const HiVec* hp = jb.gh + (size_t)r * chunks * 32 + lane;  // (6-bit experts)
     const __half* sp = jb.gs + (size_t)r * groups * 16;
     const uint4* xr[NT];
 #pragma unroll
@@ -5022,18 +5034,18 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
     for (int j = 0; j < NT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
     constexpr int GW = groups / 4;
     uint4 wv[GW][2];
-    uint2 hv[GW][2];
+    HiVec hv[GW][2];
     float sgv[GW][2];
 #pragma unroll
     for (int a2 = 0; a2 < GW; a2++) {
         const int gi = gb + a2;
         wv[a2][0] = __ldg(qp + (size_t)(2 * gi) * 32);
         wv[a2][1] = __ldg(qp + (size_t)(2 * gi + 1) * 32);
-        if constexpr (kExpertBits == 6) {
+        if constexpr (kExpertBits >= 6) {
             hv[a2][0] = __ldg(hp + (size_t)(2 * gi) * 32);
             hv[a2][1] = __ldg(hp + (size_t)(2 * gi + 1) * 32);
         } else {
-            hv[a2][0] = hv[a2][1] = make_uint2(0u, 0u);
+            hv[a2][0] = hv[a2][1] = HiVec{};
         }
         sgv[a2][0] = __half2float(sp[gi * 16 + g]) * (kXhScale * kW6Scale);
         sgv[a2][1] = __half2float(sp[gi * 16 + g + 8]) * (kXhScale * kW6Scale);
@@ -5047,7 +5059,7 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
         for (int c = 0; c < 2; c++) {
             const int ch = 2 * gi + c;
             const uint4 wc = c ? w1 : w0;
-            const uint2 hc = hv[a2][c];
+            const HiVec hc = hv[a2][c];
             uint32_t hacc[NT][2];
             uint4 b0[NT], b1[NT];
 #pragma unroll
@@ -5119,20 +5131,20 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
     Acc (*sa)[16] = sacc[warp];
     // software pipeline: the next job's weights, scales, row count, first-tile rows and activations are loaded while
     // this one computes (the activation slot g is read even past the count: those MMA columns are discarded)
-    struct Pre { uint4 w0, w1, b[4]; uint2 h0, h1; float s0, s8; int cnt, r0, r1; };
+    struct Pre { uint4 w0, w1, b[4]; HiVec h0, h1; float s0, s8; int cnt, r0, r1; };
     auto load = [&](int jj, Pre& p) {
         const MoeJob jb = jobs[jj];
         const uint4* qp = jb.dq + (size_t)r * 2 * 32 + lane;
         p.w0 = __ldg(qp); p.w1 = __ldg(qp + 32);
-        if constexpr (kExpertBits == 6) { const uint2* hq = jb.dh + (size_t)r * 2 * 32 + lane; p.h0 = __ldg(hq); p.h1 = __ldg(hq + 32); }
-        else p.h0 = p.h1 = make_uint2(0u, 0u);
+        if constexpr (kExpertBits >= 6) { const HiVec* hq = jb.dh + (size_t)r * 2 * 32 + lane; p.h0 = __ldg(hq); p.h1 = __ldg(hq + 32); }
+        else p.h0 = p.h1 = HiVec{};
         p.s0 = __half2float(jb.ds[r * 16 + g]) * (kXhScale * kW6Scale); p.s8 = __half2float(jb.ds[r * 16 + g + 8]) * (kXhScale * kW6Scale);
         const int* rl = jrow + jj * (MAXM + 1);
         p.cnt = rl[0]; p.r0 = rl[1 + 2 * t4]; p.r1 = rl[2 + 2 * t4];
         const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + g) * GRP + t4 * 16);
         p.b[0] = xr[0]; p.b[1] = xr[1]; p.b[2] = xr[8]; p.b[3] = xr[9];
     };
-    auto tile = [&](const uint4& w0, const uint4& w1, const uint2& h0, const uint2& h1, float sg, float sg8, const uint4* bb4, int cnt, int t0, int row0, int row1) {
+    auto tile = [&](const uint4& w0, const uint4& w1, const HiVec& h0, const HiVec& h1, float sg, float sg8, const uint4* bb4, int cnt, int t0, int row0, int row1) {
         const int n0 = t0 + 2 * t4, n1 = n0 + 1;
         if (n0 >= cnt) row0 = -1;
         if (n1 >= cnt) row1 = -1;
@@ -5144,7 +5156,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
 #pragma unroll
         for (int c = 0; c < 2; c++) {
             const uint4 wc = c ? w1 : w0;
-            const uint2 hc = c ? h1 : h0;
+            const HiVec hc = c ? h1 : h0;
             uint32_t hacc[2] = {0u, 0u};
             const uint4 b0 = bb4[c * 2], b1 = bb4[c * 2 + 1];
             const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
@@ -6296,13 +6308,13 @@ __global__ void __launch_bounds__(128) k_moe_dn_pf(const PfJob* __restrict__ job
                 const int r = rb + tt;
                 const uint4* qp = pj.w.dq + (size_t)r * 2 * 32 + lane;
                 const uint4 w0 = __ldg(qp), w1 = __ldg(qp + 32);
-                uint2 h0 = make_uint2(0u, 0u), h1 = h0;  // (6-bit experts: the high bits)
-                if constexpr (kExpertBits == 6) { const uint2* hq = pj.w.dh + (size_t)r * 2 * 32 + lane; h0 = __ldg(hq); h1 = __ldg(hq + 32); }
+                HiVec h0 = HiVec{}, h1 = h0;  // (6-bit experts: the high bits)
+                if constexpr (kExpertBits >= 6) { const HiVec* hq = pj.w.dh + (size_t)r * 2 * 32 + lane; h0 = __ldg(hq); h1 = __ldg(hq + 32); }
                 const float sg = __half2float(pj.w.ds[r * 16 + g]) * (kXhScale * kW6Scale), sg8 = __half2float(pj.w.ds[r * 16 + g + 8]) * (kXhScale * kW6Scale);
 #pragma unroll
                 for (int c = 0; c < 2; c++) {
                     const uint4 wc = c ? w1 : w0;
-                    const uint2 hc = c ? h1 : h0;
+                    const HiVec hc = c ? h1 : h0;
                     uint32_t hacc[NT][2];
 #pragma unroll
                     for (int j = 0; j < NT; j++) hacc[j][0] = hacc[j][1] = 0u;
