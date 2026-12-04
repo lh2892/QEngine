@@ -4896,7 +4896,7 @@ def resolve_model_args(args):
         if os.path.exists(own) and given in (None, "qwen38_syssafe.jinja", "qwen38_syssafe_low.jinja"):
             if given == "qwen38_syssafe_low.jinja" and args.reasoning_effort is None and prof.is_qwen4:
                 args.reasoning_effort = "low"
-            if given:
+            if given == "qwen38_syssafe_low.jinja":
                 print(f"[server] {given} is a Qwen3.8 template: using the model's own {own}"
                       + (" (default effort low)" if given.endswith("_low.jinja") and prof.is_qwen4 else ""))
             args.template = own
