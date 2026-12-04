@@ -47,7 +47,19 @@ from safetensors.torch import save_file
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "Qwen3.8-Flash-Next-W4A16-AutoRound")
 DST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "Qwen3.8-Flash-Next-QE-INT4")
 P = "model.language_model."
-NE, H, I = 512, 2560, 640
+# model sizes: Flash-Next by default; the source's config.json when main() has set QE_CONV_SRC_CONFIG (inherited by
+# the worker processes whatever their start method). Qwen4-35B-A3B: 256 experts, hidden 2048, expert inter 512, 40 layers
+def _shape():
+    cfg = os.environ.get("QE_CONV_SRC_CONFIG")
+    if not cfg or not os.path.exists(cfg):
+        return 512, 2560, 640, 48, 2500012
+    c = json.load(open(cfg))
+    t = c.get("text_config", c)
+    ne, h, i, nl = t["num_experts"], t["hidden_size"], t["moe_intermediate_size"], t["num_hidden_layers"]
+    return ne, h, i, nl, {2560: 2500012, 2048: 1250028}.get(h, -1)
+
+
+NE, H, I, NL, NG_ROWS = _shape()
 GPTQ_DENSE = {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj",
               "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"}
 
@@ -263,12 +275,31 @@ def conv_layer(args):
         # the directory; names are unique), not copied into the layer file
         os.symlink(os.path.relpath(os.path.join(exp_dir, f"experts_L{L:02d}.safetensors"), dst_dir), ln)
         stats["experts"] = "linked " + os.path.basename(os.path.normpath(exp_dir))
-    # routed experts: lossless repack (unless calibrated GPTQ experts are given)
+    # routed experts: lossless repack of an AutoRound source, RTN INT4 of a BF16 source with fused experts
+    # (gate_up_proj [NE, 2I, H] / down_proj [NE, H, I], e.g. Qwen/Qwen4-35B-A3B), unless calibrated GPTQ experts are given
     gu_q = torch.empty(NE, 2 * I, H // 8, dtype=torch.int32)
     gu_s = torch.empty(NE, 2 * I, H // 128, dtype=torch.float16)
     dn_q = torch.empty(NE, H, I // 8, dtype=torch.int32)
     dn_s = torch.empty(NE, H, I // 128, dtype=torch.float16)
-    for e in range(NE):
+    fused_x = pre + "mlp.experts.gate_up_proj" in S.where
+    if fused_x and not expg:
+        gu, dn = S.get(pre + "mlp.experts.gate_up_proj"), S.get(pre + "mlp.experts.down_proj")
+        assert tuple(gu.shape) == (NE, 2 * I, H) and tuple(dn.shape) == (NE, H, I), \
+            ("fused experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
+        errs = {"gate_proj": [], "up_proj": [], "down_proj": []}
+        for e in range(NE):
+            for nm, w, qd, sd, r0 in (("gate_proj", gu[e, :I], gu_q, gu_s, 0), ("up_proj", gu[e, I:], gu_q, gu_s, I),
+                                      ("down_proj", dn[e], dn_q, dn_s, 0)):
+                q, sc, st = rtn_int4(w, torch.float16)
+                qd[e, r0:r0 + q.shape[0]] = q
+                sd[e, r0:r0 + q.shape[0]] = sc
+                errs[nm].append(st["rel_err"])
+        for nm, v in errs.items():
+            v = torch.tensor(v)
+            stats[f"experts.{nm}"] = {"rel_err_mean": v.mean().item(), "rel_err_max": v.max().item()}
+        stats["experts"] = "rtn int4 g128 (bf16 fused source)"
+        del gu, dn
+    for e in range(NE if not fused_x else 0):
         b = f"{pre}mlp.experts.{e}."
         for nm, (qd, sd, r0) in (("gate_proj", (gu_q, gu_s, 0)), ("up_proj", (gu_q, gu_s, I)), ("down_proj", (dn_q, dn_s, 0))):
             qw, qz, sc = S.get(b + nm + ".qweight"), S.get(b + nm + ".qzeros"), S.get(b + nm + ".scales")
@@ -287,7 +318,7 @@ def conv_layer(args):
     # bit-exactness check on sample experts (dequantized repack == dequantized original, fp32 exact)
     g = torch.Generator().manual_seed(L)
     ver = []
-    for e in torch.randperm(NE, generator=g)[:nverify].tolist():
+    for e in (torch.randperm(NE, generator=g)[:nverify].tolist() if not fused_x else []):
         b = f"{pre}mlp.experts.{e}."
         for nm, qd, sd, r0 in (("gate_proj", gu_q, gu_s, 0), ("up_proj", gu_q, gu_s, I), ("down_proj", dn_q, dn_s, 0)):
             ref = dequant_gptq(S.get(b + nm + ".qweight"), S.get(b + nm + ".qzeros"), S.get(b + nm + ".scales"))
@@ -295,7 +326,7 @@ def conv_layer(args):
             mine = dequant_ours(qd[e, r0:r0 + n], sd[e, r0:r0 + n])
             ver.append(bool(torch.equal(ref, mine)))
     stats["experts_verified"] = len(ver) if not expg else 0
-    stats["experts_bitexact"] = all(ver) if not expg else None  # the AutoRound repack is not used with linked experts
+    stats["experts_bitexact"] = all(ver) if not expg and not fused_x else None  # the AutoRound repack is not used with linked experts
     # shared expert: RTN (or calibrated GPTQ), fp16 scales (runs in the expert kernel); gate_up stacked like the experts
     sh = {}
     for nm in ("gate_proj", "up_proj", "down_proj"):
@@ -581,6 +612,10 @@ def main():
     ap.add_argument("--experts-gptq", default="", help="dir of experts_L<l>.safetensors (qfn_gptq.py experts): calibrated "
                     "GPTQ INT4 routed experts from the BF16 checkpoint instead of the AutoRound repack")
     a = ap.parse_args()
+    global NE, H, I, NL, NG_ROWS
+    os.environ["QE_CONV_SRC_CONFIG"] = os.path.abspath(os.path.join(a.src, "config.json"))
+    NE, H, I, NL, NG_ROWS = _shape()
+    print(f"model: {NE} experts, hidden {H}, expert inter {I}, {NL} layers", flush=True)
     keep16 = tuple(c for c in a.keep_bf16.split(",") if c)
     int8 = tuple(c for c in a.int8.split(",") if c)
     for lst, nm in ((keep16, "--keep-bf16"), (int8, "--int8")):
@@ -602,7 +637,7 @@ def main():
                      and k.split(".", 4)[-1][:-len(".qweight")] in GPTQ_DENSE)
     if dense_q:
         gptq_v1_format(json.load(open(os.path.join(a.src, "config.json"))).get("quantization_config") or {}, dense_q)
-    layers = [int(x) for x in a.layers.split(",")] if a.layers else list(range(48))
+    layers = [int(x) for x in a.layers.split(",")] if a.layers else list(range(NL))
     rep_path = os.path.join(a.dst, "convert_report.json")
     report = json.load(open(rep_path)) if os.path.exists(rep_path) else {"layers": {}}
     wmap = {}
@@ -617,10 +652,10 @@ def main():
         if not os.path.exists(ng):
             raise SystemExit(f"QE_NGRAM_EXTERNAL=1: {ng} missing (tools/convert_ngram_fp8.py --out {ng})")
         h = header(ng)
-        bad = [i for i in range(128) if h.get(f"{NG_PRE}ngram_q8.shard_{i}", {}).get("shape") != [2500012, 162]
+        bad = [i for i in range(128) if h.get(f"{NG_PRE}ngram_q8.shard_{i}", {}).get("shape") != [NG_ROWS, H // 16 + 2]
                or h[f"{NG_PRE}ngram_q8.shard_{i}"]["dtype"] != "U8"]
         if bad:
-            raise SystemExit(f"{ng}: expected 128 tensors {NG_PRE}ngram_q8.shard_<i> U8 [2500012, 162]; wrong / missing "
+            raise SystemExit(f"{ng}: expected 128 tensors {NG_PRE}ngram_q8.shard_<i> U8 [{NG_ROWS}, {H // 16 + 2}]; wrong / missing "
                              f"shards {bad[:8]}")
         for k in [k for k in wmap if "ngram_embedding" in k]:  # a rerun into a DST of a linked-shard conversion
             f = os.path.join(a.dst, wmap.pop(k))
