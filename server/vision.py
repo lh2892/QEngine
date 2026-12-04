@@ -33,13 +33,13 @@ class VisionEncoder:
         # than the 27B one (vs HF fp32, test_screen.png: cos min 0.81 -> 0.88, mean 0.9981 -> 0.9992; 27B: already
         # 0.992 / 0.9997 in bf16, unchanged). Default: on for Flash-Next only (QE_VISION_RES32=0/1 overrides).
         if res32 is None:
-            res32 = bool(env_int("QE_VISION_RES32", int(cfg.get("model_type", "").startswith("qwen4_exp"))))
+            res32 = bool(env_int("QE_VISION_RES32", int(cfg.get("model_type", "").startswith(("qwen4_exp", "qwen4_moe")))))
         self.res32 = res32
         # GEMM dtype: fp16 for Flash-Next (vs HF fp32 on test_screen.png: cos min 0.998 / mean 0.99998 / rel err 0.008,
         # bf16 0.88 / 0.9992 / 0.050 at the same speed; the largest GEMM output, MLP fc2, stays ~10.6K < 65504 on
         # screenshots, photos, flat / noise images up to 4 MPix; a non-finite output falls back to bf16), bf16 for
         # the 27B (unchanged). QE_VISION_DTYPE=bf16|fp16 overrides.
-        dt_def = "fp16" if cfg.get("model_type", "").startswith("qwen4_exp") else "bf16"
+        dt_def = "fp16" if cfg.get("model_type", "").startswith(("qwen4_exp", "qwen4_moe")) else "bf16"
         dt = env_str("QE_VISION_DTYPE", dt_def).strip().lower()
         if dt not in ("fp16", "bf16"):
             print(f"[env] warning: QE_VISION_DTYPE={dt!r} is not fp16 or bf16, using the default", flush=True)
@@ -51,7 +51,11 @@ class VisionEncoder:
         self.side = int(v["num_position_embeddings"] ** 0.5)
         self.image_token = cfg["image_token_id"]
         self.vstart, self.vend = cfg["vision_start_token_id"], cfg["vision_end_token_id"]
-        pp = json.load(open(os.path.join(model_dir, "processor_config.json")))["image_processor"]
+        # processor_config.json "image_processor" (Qwen3.8); Qwen4-35B's processor_config only names its processor
+        # class and keeps the same Qwen2-VL image processor settings in preprocessor_config.json
+        pp = json.load(open(os.path.join(model_dir, "processor_config.json"))).get("image_processor")
+        if pp is None:
+            pp = json.load(open(os.path.join(model_dir, "preprocessor_config.json")))
         self.mean = np.array(pp["image_mean"], np.float32)
         self.std = np.array(pp["image_std"], np.float32)
         self.min_pixels = pp["size"]["shortest_edge"]
@@ -66,7 +70,7 @@ class VisionEncoder:
         # block (one block ahead, on a side stream) during each encode: less resident VRAM next to the Flash-Next
         # expert cache, ~30 MB copied per block
         self.stream = self.dev.type == "cuda" and bool(
-            env_int("QE_VISION_STREAM", int(cfg.get("model_type", "").startswith("qwen4_exp"))))
+            env_int("QE_VISION_STREAM", int(cfg.get("model_type", "").startswith(("qwen4_exp", "qwen4_moe")))))
         self.hw = None
         ip = os.path.join(model_dir, "model.safetensors.index.json")
         if os.path.exists(ip):
