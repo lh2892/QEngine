@@ -620,7 +620,9 @@ def main():
     r = c.post("/v1/messages/count_tokens", json={"model": name, "messages": msgs, "output_config": {"effort": "max"}})
     r2 = c.post("/v1/messages/count_tokens", json={"model": name, "messages": msgs, "reasoning_effort": "xhigh"})
     r3 = c.post("/v1/messages/count_tokens", json={"model": name, "messages": msgs, "reasoning_effort": "none"})
-    assert r.json() == r2.json() != r3.json(), (r.json(), r2.json(), r3.json())
+    # (Qwen4: effort off writes "Reasoning effort is set to off." instead of dropping the line, the same token count as
+    # xhigh; its renders per effort are checked in the template section above)
+    assert r.json() == r2.json() and (Q4 or r2.json() != r3.json()), (r.json(), r2.json(), r3.json())
 
     # start-up with a map: the banner (and the warning for a template whose efforts are not recognised)
     for tmpl, want, warn in ((None, "thinking budget by effort: low 40, xhigh 60, default none (template efforts "
