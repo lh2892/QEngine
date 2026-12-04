@@ -48,7 +48,7 @@ __device__ __forceinline__ float q_scale(float amax) {  // 22 significant bits: 
 
 // XH rows (fp16 x / 16, MMA-permuted per 64-k chunk) -> XQ rows + scales. Block = 160 threads (H / 16), one row.
 template <int G>
-__global__ void __launch_bounds__(160) k_xh_to_q(const __half* __restrict__ xh, int8_t* __restrict__ xq,
+__global__ void __launch_bounds__(H / 16) k_xh_to_q(const __half* __restrict__ xh, int8_t* __restrict__ xq,
                                                  float2* __restrict__ xqs) {
     constexpr int L = G / 16;  // threads per group
     const int r = blockIdx.x, i = threadIdx.x;
@@ -88,8 +88,9 @@ __global__ void __launch_bounds__(160) k_xh_to_q(const __half* __restrict__ xh, 
 // owner, and only the compact rows travel in the row all-gather: [XQ 2560 B][40 group scales fp32][top-10 ids][top-10
 // weights][shared gate][pad] = AGQ_ROWB bytes instead of the 5120-byte xh row. The receiver rebuilds the XQ rows +
 // scale pairs in place of its XH rows and the routing rows, so the MoE kernels see exactly what they saw before.
-constexpr int AGQ_ROWB = 2816;
-__global__ void __launch_bounds__(160) k_agq_pack(const __half* __restrict__ xh, const int* __restrict__ gsel,
+constexpr int AGQ_ROWB = (H + (H / 64) * 4 + 2 * TOPK * 4 + 4 + 15) / 16 * 16;  // 2816 (Flash-Next) / 2256
+static_assert(kModel.hidden != 2560 || AGQ_ROWB == 2816, "AGQ row");
+__global__ void __launch_bounds__(H / 16) k_agq_pack(const __half* __restrict__ xh, const int* __restrict__ gsel,
                                                   const float* __restrict__ gw, const float* __restrict__ gsh,
                                                   char* __restrict__ out) {
     const int r = blockIdx.x, i = threadIdx.x;
@@ -107,7 +108,7 @@ __global__ void __launch_bounds__(160) k_agq_pack(const __half* __restrict__ xh,
     if (i == 0) reinterpret_cast<float*>(oi + 2 * TOPK)[0] = gsh[r];
 }
 // rows [0, m) except [lo, hi) (this card's own rows, already in place)
-__global__ void __launch_bounds__(160) k_agq_unpack(const char* __restrict__ in, __half* __restrict__ xh, int* __restrict__ gsel,
+__global__ void __launch_bounds__(H / 16) k_agq_unpack(const char* __restrict__ in, __half* __restrict__ xh, int* __restrict__ gsel,
                                                     float* __restrict__ gw, float* __restrict__ gsh, int lo, int hi) {
     const int r = blockIdx.x, i = threadIdx.x;
     if (r >= lo && r < hi) return;

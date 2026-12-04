@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "../json.h"
+#include "model_check.h"
 #include "flash.h"
 #include "pp_plan.h"
 #include "flash_pp.h"
@@ -3319,6 +3320,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     auto t0 = std::chrono::steady_clock::now();
     auto secs = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     {
+        const std::string why = flash_check_config(model);
+        if (!why.empty()) { fprintf(stderr, "qflash: %s\n", why.c_str()); delete e; return nullptr; }
         DIR* d = opendir(model.c_str());
         if (!d) { fprintf(stderr, "qflash: cannot open %s\n", model_dir); delete e; return nullptr; }
         for (dirent* de; (de = readdir(d));) {

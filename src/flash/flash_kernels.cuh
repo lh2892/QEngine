@@ -134,10 +134,10 @@ __global__ void k_mtp_prep(const bf16* __restrict__ emb, const int* __restrict__
                            bf16* __restrict__ hn) {
     __shared__ float sh[32];
     const int t = blockIdx.x, y = blockIdx.y;
-    float v[10];
+    float v[H / 256];
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 10; j++) {
+    for (int j = 0; j < H / 256; j++) {
         const int d = threadIdx.x + j * 256;
         v[j] = y == 0 ? __bfloat162float(emb_row(emb, tok[t])[d]) : h[(size_t)t * RW + (y - 1) * H + d];
         ss += v[j] * v[j];
@@ -145,7 +145,7 @@ __global__ void k_mtp_prep(const bf16* __restrict__ emb, const int* __restrict__
     ss = block_sum<256>(ss, sh);
     const float r = rsqrtf(ss / H + EPS);
 #pragma unroll
-    for (int j = 0; j < 10; j++) {
+    for (int j = 0; j < H / 256; j++) {
         const int d = threadIdx.x + j * 256;
         if (y == 0) en[(size_t)t * H + d] = __float2bfloat16(v[j] * r * (1.f + __bfloat162float(we[d])));
         else hn[((size_t)t * HC + y - 1) * H + d] = __float2bfloat16(v[j] * r * (1.f + __bfloat162float(wh[(y - 1) * H + d])));
@@ -318,7 +318,7 @@ __global__ void __launch_bounds__(256) k_hcd(const uint4* __restrict__ q, const 
     const int r = blockIdx.x, br = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t4 = lane & 3;
     constexpr int K = RW, groups = K >> 7;   // 80 groups over the 4 streams
-    const int gb = br * 20 + warp * 20 / 8, ge = br * 20 + (warp + 1) * 20 / 8;
+    const int gb = br * HCD_GPS + warp * HCD_GPS / 8, ge = br * HCD_GPS + (warp + 1) * HCD_GPS / 8;
     const uint4* qp = q + (size_t)r * (K >> 5) * 32 + lane;
     const bf16* sp = s + (size_t)r * groups * 16;
     bool act[NT];
@@ -425,7 +425,6 @@ __global__ void __launch_bounds__(256) k_hcd(const uint4* __restrict__ q, const 
 // Decode HC down split by groups (no wave tail): one warp per (16-row tile r, 128-k group gi), blocks of 4 warps,
 // grid (21 tiles, 20). Partial u of the group -> P[t][stream][group in stream][HCD_ROWS] (summed in a fixed order by
 // k_hc_mid_dec: deterministic, no atomics). Same per-group arithmetic as k_hcd.
-constexpr int HCD_GPS = 20;  // 128-k groups per stream
 // GPW groups per warp (partials per stream: HCD_GPS / GPW); y != nullptr: the pending residual update is applied on
 // the fly (x = R + inj[stream] * y; k_hc_mid_dec writes the updated R)
 constexpr int HCD_GPW = 2, HCD_NP = HCD_GPS / HCD_GPW;
@@ -512,7 +511,7 @@ __device__ __forceinline__ unsigned long long gtimer() { unsigned long long t; a
 #else
 #define HCPROF(i) do {} while (0)
 #endif
-constexpr int HCDX_TW = 7, HCDX_LD = 2 * 128 + 8;  // tiles per block (21 = 3 x 7), padded row (halves)
+constexpr int HCDX_TW = HCD_TPB, HCDX_LD = 2 * 128 + 8;  // tiles per block (HCD_ROWS / 16 = 3 x HCD_TPB), padded row (halves)
 template <int NT>
 __global__ void __launch_bounds__(32 * HCDX_TW, 2) k_hcd_x(const uint4* __restrict__ q, const bf16* __restrict__ s, const float* __restrict__ R,
                                                         float* __restrict__ P, int m, const float* __restrict__ y = nullptr,
@@ -4011,16 +4010,16 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
     __shared__ float red[32];
     __shared__ float wsel[MAXM][TOPK];
     __shared__ int isel[MAXM][TOPK];
-    __shared__ float bv[16];
-    __shared__ int bi[16];
+    __shared__ float bv[NEW];
+    __shared__ int bi[NEW];
     __shared__ int cnt[NE + 1];
     const int e = threadIdx.x;
     bool hit = false;
     for (int t = 0; t < m; t++) {
-        const float x = lg[t * 528 + e];
-        const float mx = block_max<512>(x, red);
+        const float x = lg[t * RROWS + e];
+        const float mx = block_max<NE>(x, red);
         const float ex = __expf(x - mx);
-        const float den = block_sum<512>(ex, red);
+        const float den = block_sum<NE>(ex, red);
         const float pr = ex / den;
         bool taken = false;
         float tot = 0.f;
@@ -4038,7 +4037,7 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
             __syncthreads();
             if (e == 0) {
                 float V = bv[0]; int I = bi[0];
-                for (int w = 1; w < 16; w++) if (bv[w] > V || (bv[w] == V && bi[w] < I)) { V = bv[w]; I = bi[w]; }
+                for (int w = 1; w < NEW; w++) if (bv[w] > V || (bv[w] == V && bi[w] < I)) { V = bv[w]; I = bi[w]; }
                 wsel[t][k] = V; isel[t][k] = I;
             }
             __syncthreads();
@@ -4050,8 +4049,8 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
         if (e < TOPK) wsel[t][e] /= tot;
         __syncthreads();
     }
-    // local groups per expert (gmap[e * 5 + g] = local index or -1); expert NE = shared (always)
-    auto ngr = [&](int ex) { int c = 0; for (int g = 0; g < 5; g++) c += gmap[ex * 5 + g] >= 0; return c; };
+    // local groups per expert (gmap[e * NGRP + g] = local index or -1); expert NE = shared (always)
+    auto ngr = [&](int ex) { int c = 0; for (int g = 0; g < NGRP; g++) c += gmap[ex * NGRP + g] >= 0; return c; };
     cnt[e] = hit ? ngr(e) : 0;
     if (e == 0) cnt[NE] = ngr(NE);
     __syncthreads();
@@ -4065,8 +4064,8 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
     __syncthreads();
     auto emit = [&](int ex, bool shared) {
         int j = pre[ex];
-        for (int g = 0; g < 5; g++) {
-            const int li = gmap[ex * 5 + g];
+        for (int g = 0; g < NGRP; g++) {
+            const int li = gmap[ex * NGRP + g];
             if (li < 0) continue;
             const char* b = groups + (size_t)li * GRP_BYTES;
             MoeJob jb;
@@ -4077,7 +4076,7 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
             jobs[j] = jb;
             for (int t = 0; t < m; t++) {
                 float w = 0.f;
-                if (shared) w = sigm(lg[t * 528 + NE]);
+                if (shared) w = sigm(lg[t * RROWS + NE]);
                 else for (int k = 0; k < TOPK; k++) if (isel[t][k] == ex) w = wsel[t][k];
                 jw[j * MAXM + t] = w;
             }
@@ -4110,12 +4109,12 @@ __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, in
                                                 float* __restrict__ jw, int* __restrict__ njobs, int nsplit,
                                                 int* __restrict__ stats = nullptr, ColdTab ct = nullptr,
                                                 int ndev = 1 << 30, unsigned* __restrict__ coldcnt = nullptr) {
-    __shared__ float cv[16][TOPK];
-    __shared__ int ci[16][TOPK];
+    __shared__ float cv[NEW][TOPK];
+    __shared__ int ci[NEW][TOPK];
     __shared__ float wsel[MAXM][TOPK];
     __shared__ int isel[MAXM][TOPK];
     __shared__ int hitm[NE];
-    __shared__ int wtot[16];
+    __shared__ int wtot[NEW];
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
     int gm[NGRP];
 #pragma unroll
@@ -4125,13 +4124,13 @@ __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, in
     for (int t = 0; t < MAXM; t++) {
         xs[t] = 0.f;
         if (t < m)
-            for (int sp = 0; sp < nsplit; sp++) xs[t] += lg[((size_t)sp * MAXM + t) * 528 + e];
+            for (int sp = 0; sp < nsplit; sp++) xs[t] += lg[((size_t)sp * MAXM + t) * RROWS + e];
     }
     __shared__ float shw[MAXM];
     __shared__ int shg[NGRP];
     if (e < m) {  // shared expert gate of row e
         float x = 0.f;
-        for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + e) * 528 + NE];
+        for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + e) * RROWS + NE];
         shw[e] = sigm(x);
     }
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
@@ -4151,22 +4150,26 @@ __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, in
             if (lane == 0) { cv[warp][k] = __uint_as_float(M); ci[warp][k] = warp * 32 + l; }
         }
         RP(1);
-        if (warp == 0) {  // merge 16 x 10 candidates (keys), ties by expert index
-            unsigned lk[5];
-            int li[5];
+        if (warp == 0) {  // merge NEW x TOPK candidates (keys), ties by expert index; RT_PL per lane (padding: key 0)
+            unsigned lk[RT_PL];
+            int li[RT_PL];
 #pragma unroll
-            for (int j = 0; j < 5; j++) { const int c = lane * 5 + j; lk[j] = __float_as_uint(cv[c / TOPK][c % TOPK]); li[j] = ci[c / TOPK][c % TOPK]; }
+            for (int j = 0; j < RT_PL; j++) {
+                const int c = lane * RT_PL + j;
+                lk[j] = c < NEW * TOPK ? __float_as_uint(cv[c / TOPK][c % TOPK]) : 0u;
+                li[j] = c < NEW * TOPK ? ci[c / TOPK][c % TOPK] : 0x7fffffff;
+            }
             float mx = 0.f, tot = 0.f;
             for (int k = 0; k < TOPK; k++) {
                 unsigned bk = 0u;
                 int bi = 0x7fffffff;
 #pragma unroll
-                for (int j = 0; j < 5; j++)
+                for (int j = 0; j < RT_PL; j++)
                     if (lk[j] > bk || (lk[j] == bk && li[j] < bi)) { bk = lk[j]; bi = li[j]; }
                 const unsigned M = __reduce_max_sync(0xffffffffu, bk);
                 const int I = (int)__reduce_min_sync(0xffffffffu, bk == M ? (unsigned)bi : 0xffffffffu);
 #pragma unroll
-                for (int j = 0; j < 5; j++) if (lk[j] == M && li[j] == I) lk[j] = 0u;
+                for (int j = 0; j < RT_PL; j++) if (lk[j] == M && li[j] == I) lk[j] = 0u;
                 const float v = kfloat(M);
                 if (k == 0) mx = v;
                 const float w = __expf(v - mx);
@@ -4199,7 +4202,7 @@ __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, in
     int base = 0;
     for (int w = 0; w < warp; w++) base += wtot[w];
     int total = 0;
-    for (int w = 0; w < 16; w++) total += wtot[w];
+    for (int w = 0; w < NEW; w++) total += wtot[w];
     auto emit = [&](int ex, int j, bool shared) {
         for (int g = 0; g < NGRP; g++) {
             const int li = shared ? shg[g] : gm[g];
@@ -4237,14 +4240,14 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
                                                 const char* __restrict__ groups, MoeJob* __restrict__ jobs,
                                                 float* __restrict__ jw, int* __restrict__ njobs, int nsplit,
                                                 int* __restrict__ gsel, float* __restrict__ gw, unsigned* __restrict__ cnt) {
-    __shared__ unsigned ck[16 * TOPK];
-    __shared__ int ci2[16 * TOPK];
+    __shared__ unsigned ck[NEW * TOPK];
+    __shared__ int ci2[NEW * TOPK];
     __shared__ float wv[TOPK];
     __shared__ int wi[TOPK];
     __shared__ unsigned s_last;
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31, t = blockIdx.x;
     float x = 0.f;
-    for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + t) * 528 + e];
+    for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + t) * RROWS + e];
     unsigned key = fkey(x);
     for (int k = 0; k < TOPK; k++) {
         const unsigned M = __reduce_max_sync(0xffffffffu, key);
@@ -4254,11 +4257,11 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
         if (lane == 0) { ck[warp * TOPK + k] = M; ci2[warp * TOPK + k] = warp * 32 + l; }
     }
     __syncthreads();
-    if (e < 16 * TOPK) {
+    if (e < NEW * TOPK) {
         const unsigned mk = ck[e];
         const int mi = ci2[e];
         int rank = 0;
-        for (int j = 0; j < 16 * TOPK; j++) {
+        for (int j = 0; j < NEW * TOPK; j++) {
             const unsigned kj = ck[j];
             rank += kj > mk || (kj == mk && ci2[j] < mi);
         }
@@ -4285,11 +4288,11 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     __shared__ int hitm[NE];
     __shared__ float shw[MAXM];
     __shared__ int shg[NGRP];
-    __shared__ int wtot[16];
+    __shared__ int wtot[NEW];
     hitm[e] = 0;
     if (e < m) {
         float xx = 0.f;
-        for (int sp = 0; sp < nsplit; sp++) xx += lg[((size_t)sp * MAXM + e) * 528 + NE];
+        for (int sp = 0; sp < nsplit; sp++) xx += lg[((size_t)sp * MAXM + e) * RROWS + NE];
         shw[e] = sigm(xx);
     }
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
@@ -4318,7 +4321,7 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     if (lane == 31) wtot[warp] = inc;
     __syncthreads();
     int base = 0, total = 0;
-    for (int w = 0; w < 16; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
+    for (int w = 0; w < NEW; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
     auto emit = [&](int ex, int j, bool shared) {
         for (int g = 0; g < NGRP; g++) {
             const int li = shared ? shg[g] : gm[g];
@@ -4354,16 +4357,16 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
 __global__ void __launch_bounds__(512) k_topk_rows(const float* __restrict__ lg, int nsplit, int* __restrict__ gsel,
                                                    float* __restrict__ gw, float* __restrict__ gsh, int* __restrict__ stats,
                                                    int split_rows = MAXM) {
-    __shared__ unsigned ck[16 * TOPK];
-    __shared__ int ci2[16 * TOPK];
+    __shared__ unsigned ck[NEW * TOPK];
+    __shared__ int ci2[NEW * TOPK];
     __shared__ float wv[TOPK];
     __shared__ int wi[TOPK];
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31, t = blockIdx.x;
     float x = 0.f;
-    for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * split_rows + t) * 528 + e];
+    for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * split_rows + t) * RROWS + e];
     if (e == 0) {
         float xs = 0.f;
-        for (int sp = 0; sp < nsplit; sp++) xs += lg[((size_t)sp * split_rows + t) * 528 + NE];
+        for (int sp = 0; sp < nsplit; sp++) xs += lg[((size_t)sp * split_rows + t) * RROWS + NE];
         gsh[t] = sigm(xs);
     }
     // 10 rounds of a block-wide argmax: per warp redux.sync max + lowest lane, the 16 warp winners (double-buffered
@@ -4372,14 +4375,14 @@ __global__ void __launch_bounds__(512) k_topk_rows(const float* __restrict__ lg,
     for (int k = 0; k < TOPK; k++) {
         const unsigned M = __reduce_max_sync(0xffffffffu, key);
         const int l = __ffs(__ballot_sync(0xffffffffu, key == M)) - 1;
-        if (lane == 0) { ck[(k & 1) * 16 + warp] = M; ci2[(k & 1) * 16 + warp] = warp * 32 + l; }
+        if (lane == 0) { ck[(k & 1) * NEW + warp] = M; ci2[(k & 1) * NEW + warp] = warp * 32 + l; }
         __syncthreads();
-        unsigned bk = ck[(k & 1) * 16];
-        int bi = ci2[(k & 1) * 16];
+        unsigned bk = ck[(k & 1) * NEW];
+        int bi = ci2[(k & 1) * NEW];
 #pragma unroll
-        for (int w2 = 1; w2 < 16; w2++) {
-            const unsigned k2 = ck[(k & 1) * 16 + w2];
-            if (k2 > bk) { bk = k2; bi = ci2[(k & 1) * 16 + w2]; }  // same key: the lower warp (lower index) wins
+        for (int w2 = 1; w2 < NEW; w2++) {
+            const unsigned k2 = ck[(k & 1) * NEW + w2];
+            if (k2 > bk) { bk = k2; bi = ci2[(k & 1) * NEW + w2]; }  // same key: the lower warp (lower index) wins
         }
         if (bi == e) key = 0u;
         if (e == 0) { wv[k] = kfloat(bk); wi[k] = bi; }
@@ -4408,7 +4411,7 @@ __global__ void __launch_bounds__(512) k_jobs(int m, const int* __restrict__ gma
     __shared__ int hitm[NE];
     __shared__ float shw[MAXM];
     __shared__ int shg[NGRP];
-    __shared__ int wtot[16];
+    __shared__ int wtot[NEW];
     constexpr int KSL = MAXM + 4;  // padded: thread e reads row e (9-word stride, conflict-free)
     __shared__ __align__(4) signed char ksel[NE][KSL];  // ksel[expert][row] = its top-k slot or -1
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
@@ -4442,7 +4445,7 @@ __global__ void __launch_bounds__(512) k_jobs(int m, const int* __restrict__ gma
     if (lane == 31) wtot[warp] = inc;
     __syncthreads();
     int base = 0, total = 0;
-    for (int w = 0; w < 16; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
+    for (int w = 0; w < NEW; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
     auto emit = [&](int ex, int j, bool shared) {
         for (int g = 0; g < NGRP; g++) {
             const int li = shared ? shg[g] : gm[g];
@@ -4514,7 +4517,7 @@ __global__ void __launch_bounds__(512) k_jobs(int m, const int* __restrict__ gma
         atomicAdd(&g_jobstat[m][1], 1ull);
     }
     __syncthreads();
-    for (int h = warp; h < nhit; h += 16) {
+    for (int h = warp; h < nhit; h += NEW) {
         const int ex = hl[h];
         const bool shared = ex == NE;
         const int tt = lane;
@@ -4540,8 +4543,10 @@ __global__ void __launch_bounds__(512) k_jobs(int m, const int* __restrict__ gma
 // order (its 5 warps x 4 groups, acc += c * sg, then warps 1..4 added in order): logits bit-identical to gemv_w8.
 // The last block to finish adds the 5 splits, takes the top-10 of each row with one warp per row (lowest index on
 // ties, as k_topk_rows) and builds the jobs (k_jobs).
-constexpr int RF_TILES = 33, RF_SPLIT = 5;
-__global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, const bf16* __restrict__ s,
+constexpr int RF_TILES = RROWS / 16, RF_SPLIT = H / 128 / 4, RF_TPB = NEW / 4;  // 33 / 5 / 4 (Flash-Next), 17 / 4 / 2
+constexpr int RF_GX = (RF_TILES + RF_TPB - 1) / RF_TPB;  // grid (RF_GX, RF_SPLIT), NE threads
+static_assert(H % 512 == 0 && NEW % 4 == 0, "k_route_f tiling");
+__global__ void __launch_bounds__(NE) k_route_f(const uint4* __restrict__ q, const bf16* __restrict__ s,
                                                  const bf16* __restrict__ x, int m, float* __restrict__ part,
                                                  unsigned* __restrict__ cnt, float* __restrict__ lg,
                                                  int* __restrict__ gsel, float* __restrict__ gw, float* __restrict__ gsh,
@@ -4550,13 +4555,13 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
                                                  MoeJob* __restrict__ jobs, float* __restrict__ jw,
                                                  int* __restrict__ njobs, unsigned* __restrict__ coldcnt) {
     constexpr int K = H, groupsK = K >> 7;
-    __shared__ float cs[16][32][4];
-    __shared__ float sgs[16][32][2];
+    __shared__ float cs[NEW][32][4];
+    __shared__ float sgs[NEW][32][2];
     __shared__ unsigned s_last;
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
     const int g = lane >> 2, t = lane & 3;
     {
-        const int tile = blockIdx.x * 4 + (warp >> 2), gi = blockIdx.y * 4 + (warp & 3);
+        const int tile = blockIdx.x * RF_TPB + (warp >> 2), gi = blockIdx.y * 4 + (warp & 3);
         if (tile < RF_TILES) {
             const uint4* qp = q + (size_t)tile * (K >> 5) * 32 + lane;
             const bf16* sp = s + (size_t)tile * groupsK * 16;
@@ -4612,12 +4617,12 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
     __syncthreads();
     if (!s_last) return;
     // ---- last block: logits, top-10 per row, jobs
-    __shared__ float lgs[8][528];
+    __shared__ float lgs[8][RROWS];
     __shared__ float wsel[8][TOPK];
     __shared__ int hitm[NE];
     __shared__ float shw[8];
     __shared__ int shg[NGRP];
-    __shared__ int wtot[16];
+    __shared__ int wtot[NEW];
     __shared__ __align__(8) signed char ksel[NE][8];
     int gm[NGRP];
 #pragma unroll
@@ -4625,11 +4630,11 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
     hitm[e] = 0;
     *reinterpret_cast<unsigned long long*>(ksel[e]) = ~0ull;
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
-    constexpr int RF_IT = (RF_TILES * 32 + 511) / 512;
+    constexpr int RF_IT = (RF_TILES * 32 + NE - 1) / NE;
     float4 pv[RF_IT][RF_SPLIT];  // all partial loads in flight at once
 #pragma unroll
     for (int u = 0; u < RF_IT; u++) {
-        const int it = e + u * 512;
+        const int it = e + u * NE;
         if (it < RF_TILES * 32)
 #pragma unroll
             for (int ks = 0; ks < RF_SPLIT; ks++)
@@ -4637,7 +4642,7 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
     }
 #pragma unroll
     for (int u = 0; u < RF_IT; u++) {
-        const int it = e + u * 512;
+        const int it = e + u * NE;
         if (it >= RF_TILES * 32) continue;
         const int tile = it >> 5, ln = it & 31;
         float4 a = pv[u][0];
@@ -4647,19 +4652,19 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
             a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
         }
         const int gg = ln >> 2, tt = ln & 3, n0 = 2 * tt, n1 = 2 * tt + 1, r0 = tile * 16 + gg;
-        if (n0 < m) { lgs[n0][r0] = a.x; lgs[n0][r0 + 8] = a.z; lg[(size_t)n0 * 528 + r0] = a.x; lg[(size_t)n0 * 528 + r0 + 8] = a.z; }
-        if (n1 < m) { lgs[n1][r0] = a.y; lgs[n1][r0 + 8] = a.w; lg[(size_t)n1 * 528 + r0] = a.y; lg[(size_t)n1 * 528 + r0 + 8] = a.w; }
+        if (n0 < m) { lgs[n0][r0] = a.x; lgs[n0][r0 + 8] = a.z; lg[(size_t)n0 * RROWS + r0] = a.x; lg[(size_t)n0 * RROWS + r0 + 8] = a.z; }
+        if (n1 < m) { lgs[n1][r0] = a.y; lgs[n1][r0 + 8] = a.w; lg[(size_t)n1 * RROWS + r0] = a.y; lg[(size_t)n1 * RROWS + r0 + 8] = a.w; }
     }
     __syncthreads();
     if (warp < m) {  // top-10 of row `warp`: lane holds experts lane + 32 i; 10 rounds of warp max + lowest index
         const int tr = warp;
-        unsigned key[16];
+        unsigned key[NEW];
 #pragma unroll
-        for (int i = 0; i < 16; i++) key[i] = fkey(lgs[tr][lane + 32 * i]);
+        for (int i = 0; i < NEW; i++) key[i] = fkey(lgs[tr][lane + 32 * i]);
         unsigned lm = key[0];
         int li = 0;
 #pragma unroll
-        for (int i = 1; i < 16; i++) if (key[i] > lm) { lm = key[i]; li = i; }
+        for (int i = 1; i < NEW; i++) if (key[i] > lm) { lm = key[i]; li = i; }
         float myv = 0.f, top = 0.f;
         int myi = 0;
         for (int k = 0; k < TOPK; k++) {
@@ -4669,10 +4674,10 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
             if (lane == k) { myv = kfloat(M); myi = (int)I; }
             if (lane == (int)(I & 31)) {
 #pragma unroll
-                for (int i = 0; i < 16; i++) if (i == li) key[i] = 0u;
+                for (int i = 0; i < NEW; i++) if (i == li) key[i] = 0u;
                 lm = key[0]; li = 0;
 #pragma unroll
-                for (int i = 1; i < 16; i++) if (key[i] > lm) { lm = key[i]; li = i; }
+                for (int i = 1; i < NEW; i++) if (key[i] > lm) { lm = key[i]; li = i; }
             }
         }
         const float v = lane < TOPK ? __expf(myv - top) : 0.f;
@@ -4708,7 +4713,7 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
     if (lane == 31) wtot[warp] = inc;
     __syncthreads();
     int base = 0, total = 0;
-    for (int w2 = 0; w2 < 16; w2++) { if (w2 < warp) base += wtot[w2]; total += wtot[w2]; }
+    for (int w2 = 0; w2 < NEW; w2++) { if (w2 < warp) base += wtot[w2]; total += wtot[w2]; }
     auto emit = [&](int ex, int j, bool shared) {
         for (int gg = 0; gg < NGRP; gg++) {
             const int li = shared ? shg[gg] : gm[gg];
@@ -5130,7 +5135,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
 
 // ------------------------------------------------------------------ device-side speculative step
 // n-gram embedding rows of the verify rows (hash as HF Qwen4ExpTextNGramEmbedding, table in mapped host memory)
-// ngram_dec (one quantized row, 16 threads x 10 values): ngram_fmt.h
+// ngram_dec (one quantized row, 16 threads x NGRAM_SUB values): ngram_fmt.h
 // a staged row (FLASH_NGRAM_PIN=0 / disk mode): slots of NGRAM_Q8_ROW bytes, one row of the table's format each
 __device__ __forceinline__ void ngram_gather_q8(const NgramDev& ng, const uint8_t* q, int sub, bf16* __restrict__ dst) {
     ngram_dec(q, ng.fmt, sub, dst);
@@ -5142,7 +5147,7 @@ __device__ __forceinline__ void ngram_gather(const NgramDev& ng, long long row, 
     }
     const bf16* src = ng.shard[row / NGRAM_ROWS] + (size_t)(row % NGRAM_ROWS) * PLE_DIM;
 #pragma unroll
-    for (int e = 0; e < 10; e++) dst[sub * 10 + e] = src[sub * 10 + e];
+    for (int e = 0; e < NGRAM_SUB; e++) dst[sub * NGRAM_SUB + e] = src[sub * NGRAM_SUB + e];
 }
 __global__ void k_ngram(const int* __restrict__ vtok, const int* __restrict__ hist2, NgramDev ng, bf16* __restrict__ out) {
     const int j = blockIdx.x, tid = threadIdx.x;
@@ -5430,7 +5435,7 @@ __global__ void __launch_bounds__(256) k_hcd_pf(const uint4* __restrict__ q, con
     const int r = blockIdx.x, br = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t4 = lane & 3;
     constexpr int K = RW, groups = K >> 7;
-    const int gb = br * 20 + warp * 20 / 8, ge = br * 20 + (warp + 1) * 20 / 8;
+    const int gb = br * HCD_GPS + warp * HCD_GPS / 8, ge = br * HCD_GPS + (warp + 1) * HCD_GPS / 8;
     const uint4* qp = q + (size_t)r * (K >> 5) * 32 + lane;
     const bf16* sp = s + (size_t)r * groups * 16;
     uint4 w[3][4];
@@ -5516,7 +5521,7 @@ __global__ void __launch_bounds__(256) k_hcd_pf(const uint4* __restrict__ q, con
 }
 // ---- prefill HC v2: activations staged in shared memory (fp16), K split into slices, partial sums by atomics
 // grid (3 tile groups of 7 tiles, 4 streams x 4 K-slices of 640, token groups of 32), 7 warps (one 16-row tile each)
-constexpr int HKS = 640;
+constexpr int HKS = H / 4;
 // deterministic mode (FLASH_DETERMINISTIC=1): float sums by integer atomics on a 2^-30 fixed-point grid
 constexpr double FX_SCALE = 1073741824.0;
 __device__ __forceinline__ unsigned long long fx_of(float v) { return (unsigned long long)__double2ll_rn((double)v * FX_SCALE); }
@@ -5538,9 +5543,10 @@ __global__ void k_dbg_selhash(const int* __restrict__ isel, const int* __restric
 // the zeroed buffer, and 0 + a + b == 0 + b + a exactly (RN add is commutative), so the sums do not depend on the block
 // order ([qfn-boot-det]); NQ = 1 (FLASH_HCD_KS=4): 4 adds in any order (run to run noise)
 // the exactly-2-adds argument needs: K of one stream = 4 quarters of HKS, 3 x 7 warps = all HCD_ROWS / 16 tiles
-static_assert(H == 4 * HKS && 3 * 7 * 16 == HCD_ROWS, "k_hcd_pf2: grid / K split assumptions changed");
+static_assert(H == 4 * HKS && 3 * HCD_TPB * 16 == HCD_ROWS, "k_hcd_pf2: grid / K split assumptions changed");
+constexpr int HCD_PF2_RPW = (32 + HCD_TPB - 1) / HCD_TPB;  // staged rows per warp (32 rows over HCD_TPB warps)
 template <int NQ = 1>
-__global__ void __launch_bounds__(224) k_hcd_pf2(const uint4* __restrict__ q, const bf16* __restrict__ s, const float* __restrict__ R,
+__global__ void __launch_bounds__(32 * HCD_TPB) k_hcd_pf2(const uint4* __restrict__ q, const bf16* __restrict__ s, const float* __restrict__ R,
                                                  float* __restrict__ u, int C, float* __restrict__ ss = nullptr,
                                                  unsigned long long* __restrict__ fxu = nullptr,
                                                  unsigned long long* __restrict__ fxss = nullptr) {
@@ -5552,7 +5558,7 @@ __global__ void __launch_bounds__(224) k_hcd_pf2(const uint4* __restrict__ q, co
     const int tg = blockIdx.x, br = blockIdx.y / KSN, ks = blockIdx.y % KSN, t0 = blockIdx.z * 32;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
     const int m = min(32, C - t0);
-    const int T = tg * 7 + warp;
+    const int T = tg * HCD_TPB + warp;
     const bool tile = T < HCD_ROWS / 16;
     constexpr int K = RW, groups = K >> 7;
     const uint4* qp = q + (size_t)(tile ? T : 0) * (K >> 5) * 32 + lane;
@@ -5560,14 +5566,14 @@ __global__ void __launch_bounds__(224) k_hcd_pf2(const uint4* __restrict__ q, co
     float acc[4][4];
 #pragma unroll
     for (int j = 0; j < 4; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
-    float sq[5] = {0.f, 0.f, 0.f, 0.f, 0.f};  // rows warp, warp + 7, ... (32 rows over 7 warps: <= 5 each)
+    float sq[HCD_PF2_RPW] = {};  // rows warp, warp + HCD_TPB, ... (32 rows over HCD_TPB warps)
 #pragma unroll 1
     for (int qq = 0; qq < NQ; qq++) {
         const int kbase = br * H + (ks * NQ + qq) * HKS;
         if (qq) __syncthreads();  // the previous quarter's act reads are done
 #pragma unroll
-        for (int ri = 0; ri < 5; ri++) {
-            const int r = warp + ri * 7;
+        for (int ri = 0; ri < HCD_PF2_RPW; ri++) {
+            const int r = warp + ri * HCD_TPB;
             if (r >= 32) break;
             float a = 0.f;
             for (int c4 = lane; c4 < HKS / 4; c4 += 32) {
@@ -5620,8 +5626,8 @@ __global__ void __launch_bounds__(224) k_hcd_pf2(const uint4* __restrict__ q, co
     }
     if (ss && tg == 0 && lane == 0) {
 #pragma unroll
-        for (int ri = 0; ri < 5; ri++) {
-            const int r = warp + ri * 7;
+        for (int ri = 0; ri < HCD_PF2_RPW; ri++) {
+            const int r = warp + ri * HCD_TPB;
             if (r < 32 && r < m) {
                 if (fxss) atomicAdd(fxss + (size_t)(t0 + r) * HC + br, fx_of(sq[ri]));
                 else atomicAdd(ss + (size_t)(t0 + r) * HC + br, sq[ri]);
@@ -6426,9 +6432,9 @@ __global__ void __launch_bounds__(128) k_moe_dn_slot(const PfJob* __restrict__ j
 // part[t] = shared slot + the row's TOPK routed slots (k order): every element written, no memset
 // slot windows (slots.cut): only this window's slots, window 0 stores, later windows add (fixed order: windows, then
 // shared + k order inside a window)
-__global__ void __launch_bounds__(320) k_moe_sum(SlotBuf slots, const int* __restrict__ inv, int shoff,
+__global__ void __launch_bounds__(H / 8) k_moe_sum(SlotBuf slots, const int* __restrict__ inv, int shoff,
                                                  const int* __restrict__ gmap, float* __restrict__ part) {
-    const int t = blockIdx.x, i = threadIdx.x;  // 8 columns per thread (H = 2560 = 320 x 8)
+    const int t = blockIdx.x, i = threadIdx.x;  // 8 columns per thread (H / 8 threads)
     __shared__ int sl[TOPK + 1];
     int lo = 0, hi = 0x7fffffff;
     if (slots.cut) {

@@ -1,0 +1,30 @@
+#pragma once
+// Model profile of the qwen4 (Flash-Next architecture) engine: the sizes that differ between the models of the
+// architecture. They are compile-time constants (kernels unroll and size shared memory by them), so each model has
+// its own build of the engine, selected by QE_FLASH_MODEL:
+//   0  Qwen3.8-Flash-Next (qwen4_exp)  libqflash.so   / flash_run
+//   1  Qwen4-35B-A3B      (qwen4_moe)  libqflash35.so / flash_run35
+// Both are the same architecture (transformers' Qwen4Moe classes are its Qwen4Exp ones); at start-up the engine checks
+// the model's config.json against the profile it was built for (flash_check_config).
+#ifndef QE_FLASH_MODEL
+#define QE_FLASH_MODEL 0
+#endif
+
+struct ModelProfile {
+    const char* name;        // for messages
+    const char* model_type;  // config.json model_type
+    const char* lib;         // the library / tool suffix of this build ("" or "35")
+    int hidden, layers, experts, topk, inter;  // hidden_size, num_hidden_layers, num_experts, num_experts_per_tok, moe_intermediate_size
+    int q_heads, v_heads;    // num_attention_heads, linear_num_value_heads
+    int lowrank;             // hc_lowrank
+    int ngram_rows;          // rows of one n-gram table shard (ple_embedding.ngram_embedding.shard_i)
+    bool tp3;                // the head counts split over 3 tensor-parallel ranks
+};
+
+#if QE_FLASH_MODEL == 0
+constexpr ModelProfile kModel{"Qwen3.8-Flash-Next", "qwen4_exp", "", 2560, 48, 512, 10, 640, 24, 48, 320, 2500012, true};
+#elif QE_FLASH_MODEL == 1
+constexpr ModelProfile kModel{"Qwen4-35B-A3B", "qwen4_moe", "35", 2048, 40, 256, 8, 512, 16, 32, 256, 1250028, false};
+#else
+#error "QE_FLASH_MODEL: 0 (Qwen3.8-Flash-Next) or 1 (Qwen4-35B-A3B)"
+#endif

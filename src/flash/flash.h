@@ -42,21 +42,38 @@ struct QpUnion {
     int S = 0;                // its key splits
 };
 
-constexpr int H = 2560, HC = 4, RW = HC * H, LAYERS = 48, NE = 512, TOPK = 10, INTER = 640;
-constexpr int VOCAB = 248320, NQ = 24, NKV = 2, HD = 256, ROT = 64;
-constexpr int LNK = 16, LNV = 48, DK = 128, DV = 128;
+// Model profile (QE_FLASH_MODEL, model_profile.h): the sizes of the qwen4 architecture are compile-time constants, one
+// library per model (0: Qwen3.8-Flash-Next = libqflash, 1: Qwen4-35B-A3B = libqflash35). The rest is shared below.
+constexpr int H = kModel.hidden, HC = 4, RW = HC * H, LAYERS = kModel.layers, NE = kModel.experts, TOPK = kModel.topk,
+              INTER = kModel.inter;
+constexpr int VOCAB = 248320, NQ = kModel.q_heads, NKV = 2, HD = 256, ROT = 64;
+constexpr int LNK = 16, LNV = kModel.v_heads, DK = 128, DV = 128;
+// router GEMV rows: NE router rows, row NE = shared_expert_gate, zero pad to a 16-row tile
+constexpr int RROWS = NE + 16;
+// router kernels run one thread per expert: NEW warps (16 / 8); the top-k merge holds NEW x TOPK candidates, RT_PL per lane
+constexpr int NEW = NE / 32, RT_PL = (NEW * TOPK + 31) / 32;
 // row stride (floats) of the DeltaNet a / b projection rows [b: vl][a: vl][pad]: the GEMV writes its whole padded output
 // width (a multiple of 16), so the rows must be that wide. 2 vl is 32 / 48 on 3 / 2 cards (no pad) but 24 on 4 cards,
 // where a 24-float stride let row t's 8 pad outputs land on row t + 1's first 8 b values (race)
 __host__ __device__ constexpr int dn_ab_ld(int vl) { return (2 * vl + 15) / 16 * 16; }
-constexpr int LOWRANK = 320, HCD_ROWS = 336, HCU_K = 384;  // Wd + 4 inject rows (pad 16), Wu K padded to g128
+constexpr int LOWRANK = kModel.lowrank;
+// Wd + 4 inject rows, zero-padded to 3 x HCD_TPB 16-row tiles (the HC down kernels split the tiles over 3 blocks):
+// 336 = 3 x 7 x 16 (Flash-Next), 288 = 3 x 6 x 16 (Qwen4-35B)
+constexpr int HCD_ROWS = (LOWRANK + HC + 47) / 48 * 48, HCD_TPB = HCD_ROWS / 48;
+constexpr int HCD_GPS = H / 128;  // 128-k groups per stream (20 / 16)
+constexpr int HCU_K = (LOWRANK + 127) / 128 * 128;       // Wu K padded to g128: 384 / 256
 constexpr int IDX_NH = 4, IDX_HD = 128, IDX_BUDGET = 2048, IDX_R = 4, IDX_TOPB = IDX_BUDGET / IDX_R;
 // raw indexer keys by position mod IDX_TAIL: a verify forward writes up to MAXP rows past the accepted end, so with a
 // ring of 4 the keys of a rejected row (pos + 4) overwrote the accepted ones (pos) its block still needed (the block's
 // pooled key went wrong for good); 32 >= 4 + MAXP keeps every key a pooling reads
 constexpr int IDX_TAIL = 32;
-constexpr int PLE_LAYER = 1, PLE_HEADS = 16, PLE_DIM = 160, PLE_CONV = 4, PLE_DIL = 3, NGRAM_ROWS = 2500012;
+constexpr int PLE_LAYER = 1, PLE_HEADS = 16, PLE_DIM = H / PLE_HEADS, PLE_CONV = 4, PLE_DIL = 3, NGRAM_ROWS = kModel.ngram_rows;
 static_assert(PLE_DIM == NGRAM_DIM, "ngram_fmt.h");
+// size relations the kernels rely on (both profiles): 128-wide K groups of H and RW, whole 128-wide expert groups,
+// 16-row tiles of the router, the TP splits of the heads over 2 and 4 ranks (3 ranks: Flash-Next only, kModel.tp3)
+static_assert(H % 512 == 0 && INTER % 128 == 0 && RROWS % 16 == 0 && LOWRANK % 16 == 0, "model profile sizes");
+static_assert(NQ % 4 == 0 && LNV % 4 == 0 && LNK % 4 == 0, "heads split over 2 and 4 ranks");
+static_assert(!kModel.tp3 || (NQ % 3 == 0 && LNV % 3 == 0), "heads split over 3 ranks");
 constexpr int PFM = 512;               // rows per prefill chunk
 // rows of one prefill collective (all-reduce + HC on own rows + row all-gather) at most: a collective covers whole
 // mixer chunks (FLASH_ARU, default 2 chunks), the MoE half runs per collective unit (prefill-r2)

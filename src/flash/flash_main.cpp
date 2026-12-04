@@ -26,6 +26,7 @@
 #include "card_probe.h"
 #include "flash_steer.h"
 #include "../json.h"
+#include "model_check.h"
 
 using namespace flash;
 
@@ -212,6 +213,8 @@ int main(int argc, char** argv) {
 
     SafeTensors st;
     {
+        const std::string why = flash_check_config(model);
+        if (!why.empty()) { fprintf(stderr, "flash_run: %s\n", why.c_str()); return 1; }
         DIR* d = opendir(model.c_str());
         for (dirent* e; (e = readdir(d));) {
             std::string n = e->d_name;

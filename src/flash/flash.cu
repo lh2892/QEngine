@@ -1291,11 +1291,11 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         // MoE
         static const bool r8 = env_int("FLASH_ROUTER8", 1);
         if (r8)
-            L.router8 = load_w8(528, H, {{B(st, pre + "mlp.gate.weight"), H, NE, H, 0, 0},
+            L.router8 = load_w8(RROWS, H, {{B(st, pre + "mlp.gate.weight"), H, NE, H, 0, 0},
                                          {B(st, pre + "mlp.shared_expert_gate.weight"), H, 1, H, NE, 0}},
                                 this, A, st_);
         else
-            L.router = load_w16(528, H, {{B(st, pre + "mlp.gate.weight"), H, NE, H, 0, 0},
+            L.router = load_w16(RROWS, H, {{B(st, pre + "mlp.gate.weight"), H, NE, H, 0, 0},
                                          {B(st, pre + "mlp.shared_expert_gate.weight"), H, 1, H, NE, 0}},
                                 this, A, st_);
         if (views() && li >= 0) {
@@ -1755,7 +1755,7 @@ void Worker::alloc_full(Layer& L) {
 // row sizes of the big-batch buffers (alloc_rows: R, hu, x, xh, part, y, rlog, pler; pfact_), see bt_buf
 std::vector<size_t> Worker::bt_row_bytes() {
     return {(size_t)RW * 4, (size_t)HC * HCD_ROWS * 4, (size_t)H * 2, (size_t)H * 2, (size_t)H * 4, (size_t)H * 4,
-            (size_t)4 * 528 * 4, (size_t)H * 2, (size_t)(TOPK + 1) * NGRP * GRP * 2};
+            (size_t)4 * RROWS * 4, (size_t)H * 2, (size_t)(TOPK + 1) * NGRP * GRP * 2};
 }
 // a batch-sized buffer of n rows of rb bytes: rows past pfbn_base_ are expert-cache slots between big batches
 // (bt_regs_, own memory up to pfbn_mid_), rows past pfbn_mid_ share the KV arrays' tails (al_*)
@@ -1811,7 +1811,7 @@ void Worker::alloc_rows(int n, Bufs& b, int nb) {
     b.ab = (bf16*)dalloc((size_t)n0 * outw_ * 2);
     b.part = (float*)bt_buf(n, (size_t)H * 4);
     b.y = (float*)bt_buf(n, (size_t)H * 4);
-    b.rlog = (float*)bt_buf(n, (size_t)4 * 528 * 4);
+    b.rlog = (float*)bt_buf(n, (size_t)4 * RROWS * 4);
     b.pler = (bf16*)bt_buf(n, (size_t)H * 2);
     b.pleh = (__half*)dalloc((size_t)n0 * H * 2);
     b.gsel = (int*)dalloc((size_t)n * TOPK * 4);
@@ -2053,7 +2053,7 @@ void Worker::alloc_state() {
         agq_x_ = (bf16*)dalloc((size_t)AC * H * 2);
         agq_r8_ = (int8_t*)dalloc((size_t)AC * H);
         agq_r8s_ = (float2*)dalloc((size_t)AC * (H / 128) * 8);
-        agq_rlog_ = (float*)dalloc((size_t)AC * 528 * 4);
+        agq_rlog_ = (float*)dalloc((size_t)AC * RROWS * 4);
         CUDA_CHECK(cudaFuncSetAttribute(k_rows_q, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)RQ_SMEM));
     }
     // decode rows alias the prefill buffers (never live at the same time; every forward starts from the embedding),
@@ -4083,8 +4083,8 @@ static void hcd_pf2(const HcW& w, const float* R, float* u, int m, float* ss, un
         if (v != 2 && v != 4) fprintf(stderr, "[flash] FLASH_HCD_KS=%d: only 2 (default) or 4 (old split); using 2\n", v);
         return v == 4 ? 4 : 2;
     }();
-    if (ksn == 4 || fu) k_hcd_pf2<1><<<dim3(3, HC * 4, (m + 31) / 32), 224, 0, s>>>(w.fd.q, w.fd.s, R, u, m, ss, fu, fs);
-    else k_hcd_pf2<2><<<dim3(3, HC * 2, (m + 31) / 32), 224, 0, s>>>(w.fd.q, w.fd.s, R, u, m, ss, fu, fs);
+    if (ksn == 4 || fu) k_hcd_pf2<1><<<dim3(3, HC * 4, (m + 31) / 32), 32 * HCD_TPB, 0, s>>>(w.fd.q, w.fd.s, R, u, m, ss, fu, fs);
+    else k_hcd_pf2<2><<<dim3(3, HC * 2, (m + 31) / 32), 32 * HCD_TPB, 0, s>>>(w.fd.q, w.fd.s, R, u, m, ss, fu, fs);
 }
 
 // [qfn-tailpf] the next dense op's weights for the tail prefetch of the kernel before it (k_hcu / k_dn_out), single-sequence
@@ -4845,8 +4845,8 @@ void Worker::moe(Layer& L, int m) {
         int ns = 4;
         if (moe_pre_) {
         } else {
-        if (L.router8.q) { rows8(L.router8, x_, H, rlog_, 528, m, st_); ns = 1; }
-        else gemv_w16_rows(L.router, x_, H, rlog_, 528, m, st_, 4, (size_t)m * 528);
+        if (L.router8.q) { rows8(L.router8, x_, H, rlog_, RROWS, m, st_); ns = 1; }
+        else gemv_w16_rows(L.router, x_, H, rlog_, RROWS, m, st_, 4, (size_t)m * RROWS);
         k_topk_rows<<<m, NE, 0, st_>>>(rlog_, ns, gsel_, gw_, gsh_, L.stats, m);
         }
         // down into the slot buffer + ordered sums (not in deterministic mode: its fixed-point atomics are exact)
@@ -4889,7 +4889,7 @@ void Worker::moe(Layer& L, int m) {
         {
             int8_t* const xq = reinterpret_cast<int8_t*>(xh_);
             float2* const xqs = reinterpret_cast<float2*>(xq + H);
-            if (!moe_pre_) k_xh_to_q<64><<<m, 160, 0, st_>>>(xh_, xq, xqs);
+            if (!moe_pre_) k_xh_to_q<64><<<m, H / 16, 0, st_>>>(xh_, xq, xqs);
             // half-group blocks (WT = 1: 128 registers, 2 blocks / SM). The whole-group variant (WT = 2, 248 registers,
             // 1 block / SM; tools/mb/mb_gu_det.cu) gave different activations for a few tokens now and then next to the
             // engine's other streams in an earlier test setup, and later proved deterministic but not faster.
@@ -4947,7 +4947,7 @@ void Worker::moe(Layer& L, int m) {
             else if (dtt == 1) k_moe_dn_q<1, false><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
             else if (dpk) k_moe_dn_q<2, true, 3><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
             else k_moe_dn_q<2, false><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            k_moe_sum<<<m, 320, 0, st_>>>(sb, pfinv_, m * TOPK, L.gmap, part_);
+            k_moe_sum<<<m, H / 8, 0, st_>>>(sb, pfinv_, m * TOPK, L.gmap, part_);
             }
         } else {
             k_moe_dn_pf<2><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
@@ -4974,14 +4974,14 @@ void Worker::moe(Layer& L, int m) {
     static const int gmin = env_int("FLASH_MOE_G", 9);
     const bool grouped = gmin > 0 && m >= gmin && m > 1 && !(L.router8.q && m <= 8 && (rv == 0 || rv == 5)) && rv != 2;
     if (L.router8.q && m <= 8 && (rv == 0 || rv == 5)) {  // router v5: GEMV + top-10 + jobs in one kernel
-        k_route_f<<<dim3(9, RF_SPLIT), 512, 0, st_>>>(L.router8.q, L.router8.s, x_, m, rfpart_, rfcnt_, rlog_, gsel_, gw_,
+        k_route_f<<<dim3(RF_GX, RF_SPLIT), NE, 0, st_>>>(L.router8.q, L.router8.s, x_, m, rfpart_, rfcnt_, rlog_, gsel_, gw_,
                                                      gsh_, L.stats, L.gmap, L.groups, ctab(L), L.ndev, jobs_, jw_, njobs_,
                                                      coldcnt_);
         KCHK("k_route_f");
     } else {
     int RS = 4;  // router K split (33 row tiles alone would leave most SMs idle)
-    if (L.router8.q) { gemv_w8(L.router8, x_, H, rlog_, 528, m, st_); RS = 1; }
-    else gemv_w16(L.router, x_, H, rlog_, 528, m, st_, RS, (size_t)MAXM * 528);
+    if (L.router8.q) { gemv_w8(L.router8, x_, H, rlog_, RROWS, m, st_); RS = 1; }
+    else gemv_w16(L.router, x_, H, rlog_, RROWS, m, st_, RS, (size_t)MAXM * RROWS);
     if (rv == 4 || (rv != 2 && m > 1)) {  // FLASH_ROUTE=1: the previous default (v4, route2 for m = 1)  // per-row top-10 blocks + one job-building block
         k_topk_rows<<<m, NE, 0, st_>>>(rlog_, RS, gsel_, gw_, gsh_, L.stats);
         KCHK("k_topk_rows");
@@ -6147,16 +6147,16 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
                 k_xh_to_x<<<64, 256, 0, ps>>>(xho, agq_x_, (size_t)nr * H / 2);
                 k_x_to_r8<<<nr, H / 16, 0, ps>>>(agq_x_, H, H, agq_r8_, agq_r8s_);
                 k_rows_q<<<dim3((nr + RQ_TB - 1) / RQ_TB, (ml->router8.n + RQ_NB - 1) / RQ_NB), 256, RQ_SMEM, ps>>>(
-                    ml->router8.q, ml->router8.s, H, ml->router8.n, agq_r8_, agq_r8s_, agq_rlog_, 528, nr);
+                    ml->router8.q, ml->router8.s, H, ml->router8.n, agq_r8_, agq_r8s_, agq_rlog_, RROWS, nr);
                 k_topk_rows<<<nr, NE, 0, ps>>>(agq_rlog_, 1, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0, nullptr, nr);
                 int8_t* const xq = reinterpret_cast<int8_t*>(xho);
-                k_xh_to_q<64><<<nr, 160, 0, ps>>>(xho, xq, reinterpret_cast<float2*>(xq + H));
-                k_agq_pack<<<nr, 160, 0, ps>>>(xho, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0,
+                k_xh_to_q<64><<<nr, H / 16, 0, ps>>>(xho, xq, reinterpret_cast<float2*>(xq + H));
+                k_agq_pack<<<nr, H / 16, 0, ps>>>(xho, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0,
                                                  reinterpret_cast<char*>(xb) + (size_t)o0 * AGQ_ROWB);
                 KCHK("agq owner");
             }
             row_ag(1, o0, o1, ps, 0, rr, AGQ_ROWB);
-            k_agq_unpack<<<mc, 160, 0, ps>>>(reinterpret_cast<const char*>(xb) + (size_t)off * AGQ_ROWB, xhb + (size_t)off * H,
+            k_agq_unpack<<<mc, H / 16, 0, ps>>>(reinterpret_cast<const char*>(xb) + (size_t)off * AGQ_ROWB, xhb + (size_t)off * H,
                                                gsel_ + (size_t)off * TOPK, gw_ + (size_t)off * TOPK, gsh_ + off, o0 - off, o1 - off);
             KCHK("agq unpack");
         } else if (sp && next) {

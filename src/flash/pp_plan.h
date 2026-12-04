@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "model_profile.h"
 #include <functional>
 #include <limits>
 #include <string>
@@ -45,10 +46,10 @@ inline bool parse_par(const char* s, Par* out, std::string* err = nullptr, bool 
 }
 
 // ---------------------------------------------------------------- model shape (mirrors flash.h; static_asserts there)
-constexpr int kLayers = 48;
+constexpr int kLayers = kModel.layers;
 constexpr int kQsaEvery = 4;   // layers 3, 7, ..., 47 are QSA (full attention), the others DeltaNet
 constexpr int kPleLayer = 1;   // the n-gram embedding (PLE) block sits in layer 1
-constexpr int kRW = 4 * 2560;  // the hyper-connection residual row (4 streams x 2560) crossing a stage boundary
+constexpr int kRW = 4 * kModel.hidden;  // the hyper-connection residual row (4 streams x hidden) crossing a stage boundary
 constexpr double kHopBytesPerRow = (double)kRW * 4;  // fp32: 40,960 B per token per boundary
 inline bool is_qsa(int li) { return li % kQsaEvery == kQsaEvery - 1; }
 
@@ -58,20 +59,25 @@ inline bool is_qsa(int li) { return li % kQsaEvery == kQsaEvery - 1; }
 // bytes of one QSA layer's K / V + scales per token: 1,040 (FP8) or 576 (4-bit, FLASH_KV_BITS=4); the engine sets it
 // when it resolves the KV format (flash.cu kv4_mode), before any plan (the unit tests keep FP8)
 inline double& kv_layer_bytes() { static double b = 1040.0; return b; }
+// Qwen4-35B (QE_FLASH_MODEL 1): the same parts scaled by the model's sizes (kS2 = (hidden / 2560)^2 for the dense
+// matrices), estimates, not measured
+constexpr double kS1 = kModel.hidden / 2560.0, kS2 = kS1 * kS1;
+constexpr double kGrpBytes = 198.0 * kModel.hidden;  // INT4 128-wide expert group (506,880 B at 2560)
+constexpr double kExpLayerGroups = (kModel.experts + 1.0) * (kModel.inter / 128);  // 2565 / 1028
 struct ModelBytes {
-    double expert_layer = 2565.0 * 506880.0;  // 1.300 GB: all expert groups of one layer (routed + shared)
-    double gdn_dense = 30.5e6;                // DeltaNet in / out projections, a / b, conv, norms (one whole layer)
-    double qsa_dense = 38.3e6;                // QSA q / k / v / gate / o, indexer projection, norms
-    double hc_layer = 15.2e6;                 // the two hyper-connection reads of a layer (INT8, replicated in TP)
-    double router_layer = 1.4e6;              // INT8 router (528 x 2560)
-    double ple = 16.5e6;                      // layer 1: PLE key / value projections + norms + conv
-    double lm_head = 0.636e9;                 // INT8 lm_head (248,320 x 2560)
-    double draft_head = 0.168e9;              // balanced draft head (65,536 rows)
-    double mtp_dense = 0.07e9;                // MTP block: its QSA layer, fc_embedding / fc_hidden, HC, router
-    double mtp_experts = 1.300e9;             // its expert groups
+    double expert_layer = kExpLayerGroups * kGrpBytes;  // 1.300 GB: all expert groups of one layer (routed + shared)
+    double gdn_dense = 30.5e6 * kS2 * kModel.v_heads / 48.0;               // DeltaNet in / out projections, a / b, conv, norms (one whole layer)
+    double qsa_dense = 38.3e6 * kS1 * kModel.q_heads / 24.0;               // QSA q / k / v / gate / o, indexer projection, norms
+    double hc_layer = 15.2e6 * kS1 * kModel.lowrank / 320.0;                // the two hyper-connection reads of a layer (INT8, replicated in TP)
+    double router_layer = 1.4e6 * kS1 * (kModel.experts + 16) / 528.0;             // INT8 router (528 x 2560)
+    double ple = 16.5e6 * kS2;                     // layer 1: PLE key / value projections + norms + conv
+    double lm_head = 0.636e9 * kS1;                // INT8 lm_head (248,320 x 2560)
+    double draft_head = 0.168e9 * kS1;             // balanced draft head (65,536 rows)
+    double mtp_dense = 0.07e9 * kS2;               // MTP block: its QSA layer, fc_embedding / fc_hidden, HC, router
+    double mtp_experts = kExpLayerGroups * kGrpBytes;            // its expert groups
     double kv_tok_layer = kv_layer_bytes() + 64.0;  // one QSA layer, one token: K / V + scales (1,040 B fp8, 576 B 4-bit) + pooled indexer key
-    double dn_state_layer = 48.0 * 128 * 128 * 4 + 3.0 * (2 * 16 * 128 + 48 * 128) * 4;  // DeltaNet S + conv history, one sequence
-    double row_buf = 72.0 * 1024;             // prefill batch buffers per row (R, HC sums, x / xh, part, y, router, n-gram rows, MoE slots)
+    double dn_state_layer = kModel.v_heads * 128.0 * 128 * 4 + 3.0 * (2 * 16 * 128 + kModel.v_heads * 128) * 4;  // DeltaNet S + conv history, one sequence
+    double row_buf = 72.0 * 1024 * kS1;            // prefill batch buffers per row (R, HC sums, x / xh, part, y, router, n-gram rows, MoE slots)
     double ctx_overhead = 0.9e9;              // CUDA context, cuBLAS / graph workspaces, small tables per card
 };
 
@@ -80,11 +86,11 @@ struct ModelBytes {
 // layers, QSA attention + indexer + exchanges 47 / 70 over 12 layers, GDN GEMM + chunk kernels 42 / 37 over 36 layers,
 // HC 19 over 48). The exchanges inside a TP layer vanish in PP; they stay in the numbers as a margin.
 struct CostModel {
-    double moe = 2 * 92.8 / 49;       // 3.79 ms/1K per layer (whole layer on one card)
-    double gdn = 2 * 42.3 / 36;       // 2.35
-    double qsa_10k = 2 * 47.0 / 12;   // 7.83 at a 10K context
-    double qsa_90k = 2 * 70.4 / 12;   // 11.7 at 90K (block selection + attention grow with the context)
-    double hc = 2 * 19.6 / 48;        // 0.82
+    double moe = 2 * 92.8 / 49 * kS1 * (kModel.topk * kModel.inter) / 6400.0;      // 3.79 ms/1K per layer (whole layer on one card)
+    double gdn = 2 * 42.3 / 36 * kS2;      // 2.35
+    double qsa_10k = 2 * 47.0 / 12 * kModel.q_heads / 24.0;  // 7.83 at a 10K context
+    double qsa_90k = 2 * 70.4 / 12 * kModel.q_heads / 24.0;  // 11.7 at 90K (block selection + attention grow with the context)
+    double hc = 2 * 19.6 / 48 * kS1;       // 0.82
     double head_last = 2.0;           // final mixer + lm_head of the batch's last row + MTP fill (approx. one QSA mixer)
     double mtp_layer = 0.0;           // MTP block over the prompt rows (set from moe + qsa when the MTP fill runs)
     double ple_first = 1.0;           // PLE block (n-gram rows) on the stage that holds layer 1

@@ -118,6 +118,19 @@ target_include_directories(qflash PRIVATE src)
 target_link_libraries(qflash PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_include_directories(qflash PRIVATE ${CMAKE_BINARY_DIR}/gen)
 add_dependencies(qflash qe_build_id)
+# Qwen4-35B-A3B: the same engine built for the model profile 1 (src/flash/model_profile.h; sizes are compile-time
+# constants). QE_FLASH35=OFF skips it (half the Flash-Next build time).
+option(QE_FLASH35 "build the Qwen4-35B-A3B engine (libqflash35, flash_run35)" ON)
+if(QE_FLASH35)
+  add_executable(flash_run35 src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+  add_library(qflash35 SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+  foreach(t flash_run35 qflash35)
+    target_compile_definitions(${t} PRIVATE QE_FLASH_MODEL=1)
+    target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+    target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
+    add_dependencies(${t} qe_build_id)
+  endforeach()
+endif()
 
 # CPU unit tests of the comm rules and the exchange flag protocol (no GPU): ctest
 enable_testing()
