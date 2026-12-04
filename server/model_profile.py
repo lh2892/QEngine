@@ -118,6 +118,10 @@ FAMILIES = {
         drop_empty_turns=True, merge_system=True,
     ),
 }
+# Qwen4-35B-A3B (qwen4_moe): the Flash-Next architecture at a smaller size, served by the Flash-Next engine built for its
+# sizes (libqflash35, src/flash/model_profile.h); the family stays qwen38-flash-next (same tokenizer, tool format,
+# cleanups), these keys differ. TP on 2 or 4 cards: equal expert-group split.
+QWEN4_35B = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash35.so", split="")
 
 
 class Profile:
@@ -143,7 +147,7 @@ class Profile:
         cfg = _load(os.path.join(model_dir, "config.json"))
         text = cfg.get("text_config") or cfg
         self.model_type = cfg.get("model_type") or text.get("model_type") or ""
-        self.family = ("qwen38-flash-next" if self.model_type.startswith("qwen4_exp") else
+        self.family = ("qwen38-flash-next" if self.model_type.startswith(("qwen4_exp", "qwen4_moe")) else
                        "glm53-flash" if self.model_type.startswith("glm5_next") else
                        "gptoss" if self.model_type == "gpt_oss" else
                        "inkling" if self.model_type.startswith("inkling2") else "qwen38-27b")
@@ -155,6 +159,8 @@ class Profile:
         eos = self.gen.get("eos_token_id", text.get("eos_token_id"))
         self.eos_ids = sorted(set(eos if isinstance(eos, list) else [eos] if eos is not None else []))
         self.defaults = dict(FAMILIES[self.family])
+        if self.model_type.startswith("qwen4_moe"):
+            self.defaults.update(QWEN4_35B)
 
     @property
     def is_glm(self):
