@@ -250,7 +250,7 @@ def load_gptq(d, fn):
 
 
 def conv_layer(args):
-    L, src_dir, dst_dir, nverify, dense_dir, exp_dir, keep16, int8 = args
+    L, src_dir, dst_dir, nverify, dense_dir, exp_dir, keep16, int8, shared16 = args
     t0 = time.time()
     torch.set_num_threads(int(os.environ.get("QE_CONV_THREADS", "6")))
     S = Src(src_dir)
@@ -327,17 +327,24 @@ def conv_layer(args):
             ver.append(bool(torch.equal(ref, mine)))
     stats["experts_verified"] = len(ver) if not expg else 0
     stats["experts_bitexact"] = all(ver) if not expg and not fused_x else None  # the AutoRound repack is not used with linked experts
-    # shared expert: RTN (or calibrated GPTQ), fp16 scales (runs in the expert kernel); gate_up stacked like the experts
+    # shared expert: RTN (or calibrated GPTQ), fp16 scales (runs in the expert kernel); gate_up stacked like the experts.
+    # --shared-bf16: kept BF16 (the engine runs it as INT8 g128 on its dense row kernels, Layer::sh_n)
     sh = {}
     for nm in ("gate_proj", "up_proj", "down_proj"):
         w = S.get(f"{pre}mlp.shared_expert.{nm}.weight")
+        if shared16:
+            out[f"{pre}mlp.shared_expert.{nm}.weight"] = w.contiguous()
+            continue
         q, s, st = rtn_int4(w, torch.float16)
         sh[nm] = (q, s)
         stats[f"shared_expert.{nm}"] = st
-    out[pre + "mlp.shared_expert.gate_up_proj.weight_packed"] = torch.cat([sh["gate_proj"][0], sh["up_proj"][0]])
-    out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
-    out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
-    out[pre + "mlp.shared_expert.down_proj.weight_scale"] = sh["down_proj"][1]
+    if shared16:
+        stats["shared_expert"] = "bf16 (INT8 at load)"
+    else:
+        out[pre + "mlp.shared_expert.gate_up_proj.weight_packed"] = torch.cat([sh["gate_proj"][0], sh["up_proj"][0]])
+        out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
+        out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
+        out[pre + "mlp.shared_expert.down_proj.weight_scale"] = sh["down_proj"][1]
     for k, v in dense.items():  # calibrated GDN / shared expert / PLE replace the RTN tensors of the same names
         base = k[len(pre):].rsplit(".", 1)[0]
         if k in out:  # shared expert: same shape / dtype as the RTN tensors
@@ -609,6 +616,8 @@ def main():
     ap.add_argument("--index-from", default="", help="checkpoint dir whose index entries for the files not written here "
                     "(base, vision, MTP, n-gram; with --skip-base / --skip-mtp) are merged into this index (server/vision.py "
                     "resolves tensors through it)")
+    ap.add_argument("--shared-bf16", action="store_true", help="keep the trunk's shared experts BF16 (the engine: INT8 "
+                    "g128 on its dense row kernels instead of INT4 groups; the MTP block keeps its INT4 copy)")
     ap.add_argument("--experts-gptq", default="", help="dir of experts_L<l>.safetensors (qfn_gptq.py experts): calibrated "
                     "GPTQ INT4 routed experts from the BF16 checkpoint instead of the AutoRound repack")
     a = ap.parse_args()
@@ -689,7 +698,7 @@ def main():
 
     t0 = time.time()
     with ProcessPoolExecutor(a.workers) as ex:
-        futs = [ex.submit(conv_layer, (L, a.src, a.dst, a.verify, a.dense_gptq, a.experts_gptq, keep16, int8)) for L in layers]
+        futs = [ex.submit(conv_layer, (L, a.src, a.dst, a.verify, a.dense_gptq, a.experts_gptq, keep16, int8, a.shared_bf16)) for L in layers]
         fb = None if a.skip_base else ex.submit(conv_base, (a.src, a.dst))
         fm = None if a.skip_mtp else ex.submit(conv_mtp if a.mtp_int4 else conv_mtp_bf16, (a.src, a.dst))
         fm2 = ex.submit(conv_mtp_bf16, (a.src, a.dst)) if (a.mtp_int4 and not a.skip_mtp) else None

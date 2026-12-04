@@ -291,6 +291,11 @@ struct Layer {
     // MoE
     W16 router;            // [528, 2560]: 512 router rows, row 512 = shared_expert_gate, zero pad (BF16; FLASH_ROUTER8=0)
     W8 router8;            // the same INT8 g128 (default: KL at the BF16 floor)
+    // INT8 shared expert (a checkpoint that stores mlp.shared_expert.{gate,up,down}_proj.weight in BF16 and no INT4
+    // groups of it): this rank's 128-wide intermediate groups as two INT8 g128 matrices, run after the routed experts
+    // by the dense row kernels (Worker::shared8); sh_n = this rank's intermediate columns, 0: the INT4 groups path
+    W8 sh_gu, sh_dn;       // gu rows [gate sh_n][up sh_n], K = H; dn [H][sh_n]
+    int sh_n = 0;
     char* groups = nullptr;   // local expert groups, stride GRP_BYTES (device: indices < ndev)
     char* hgroups = nullptr;  // cold groups in mapped pinned host memory (indices >= ndev): the full host copy
     char* hgroups_h = nullptr;  // the same, host address
@@ -1078,6 +1083,8 @@ private:
         __half *xh, *ah, *pleh;
         int* gsel;
         float *Rm = nullptr, *Rm2 = nullptr, *Rsave = nullptr, *mtp_fe = nullptr, *mtp_fh = nullptr;
+        float *shy = nullptr, *shz = nullptr;  // INT8 shared expert: gate / up outputs [rows][2 sh_max_], down [rows][H]
+        bf16* sha = nullptr;                   // its activations [rows][sh_max_]
     };
     void alloc_rows(int n, Bufs& b, int nb = 0);
     static std::vector<size_t> bt_row_bytes();
@@ -1221,6 +1228,9 @@ private:  // block unions of the prefill attention row groups (flash_pfq.cuh k_q
     void qsa(Layer& L, int li, int pos, int m);
     void qsa_kv(Layer& L, int m);  // prefill rows that feed no draft: K/V + indexer keys only ([qfn-mtp-1row])
     void moe(Layer& L, int m);
+    void moe_routed(Layer& L, int m);
+    void shared8(Layer& L, int m);  // part_ += sigmoid(shared gate) x INT8 shared expert (L.sh_n > 0)
+    int sh_max_ = 0;           // largest L.sh_n of this worker (the shared-expert scratch of the batch buffers)
     // pipelined QSA prefill chunks (prefill-r3, FLASH_QSA_PIPE): qsa() with qsa_split_ = 1 stops after sending the
     // chunk's partials (buffers of slot qsa_buf_), qsa_back(slot) combines them and runs o_proj later, after the next
     // chunk's front half (the partial exchange flies under it)
@@ -1384,6 +1394,8 @@ private:  // block unions of the prefill attention row groups (flash_pfq.cuh k_q
     float* xpr_[4] = {};
     bool qsa_a_ = false;
     bool agq_on_ = false;     // MoE input quantized + routed on the owner, compact rows gathered
+    float *shy_ = nullptr, *shz_ = nullptr;  // INT8 shared expert scratch (Bufs::shy / shz / sha)
+    bf16* sha_ = nullptr;
     bool moe_pre_ = false;    // this moe() call's rows are quantized and routed already (gsel_ / gw_ / gsh_ at the rows)
     bf16* agq_x_ = nullptr;   // owner scratch [AG_CAP][H]: router input x
     int8_t* agq_r8_ = nullptr;

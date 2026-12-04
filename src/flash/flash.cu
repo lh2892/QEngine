@@ -1303,6 +1303,25 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
             L.router = load_w16(RROWS, H, {{B(st, pre + "mlp.gate.weight"), H, NE, H, 0, 0},
                                          {B(st, pre + "mlp.shared_expert_gate.weight"), H, 1, H, NE, 0}},
                                 this, A, st_);
+        {  // INT8 shared expert (Layer::sh_n): the BF16 tensors and no INT4 groups of it in the checkpoint
+            const std::string sp = pre + "mlp.shared_expert.";
+            if (!st.has(sp + "gate_up_proj.weight_packed") && st.has(sp + "gate_proj.weight")) {
+                CHECK(!views(), "flash: an INT8 (BF16-stored) shared expert does not support the shared expert views (mode A)");
+                const int g0 = p_.rank * NGRP / p_.ngpu, g1 = (p_.rank + 1) * NGRP / p_.ngpu, n = (g1 - g0) * GRP;
+                if (n > 0) {
+                    const size_t r0 = (size_t)g0 * GRP;
+                    L.sh_gu = load_w8(2 * n, H, {{B(st, sp + "gate_proj.weight") + r0 * H, H, n, H, 0, 0},
+                                                 {B(st, sp + "up_proj.weight") + r0 * H, H, n, H, n, 0}}, this, A, st_);
+                    L.sh_dn = load_w8(H, n, {{B(st, sp + "down_proj.weight") + r0, INTER, H, n, 0, 0}}, this, A, st_);
+                }
+                L.sh_n = n > 0 ? n : -1;  // -1: this rank holds none of it (the INT4 groups are skipped all the same)
+                sh_max_ = std::max(sh_max_, n);
+                if (agq_on_) {
+                    agq_on_ = false;  // (AGQ ships INT8 rows only: the shared expert reads the bf16 MoE input x_)
+                    if (p_.rank == 0) fprintf(stderr, "[flash] INT8 shared expert: AGQ prefill off (it gathers no bf16 MoE input)\n");
+                }
+            }
+        }
         if (views() && li >= 0) {
             // mode A shared expert views: no trunk expert weights of its own (the MTP block keeps its own groups: the
             // expert-cache table covers the trunk layers only)
@@ -1508,10 +1527,11 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     // cold experts (routing statistics, --cold): their groups in pinned host memory, read over PCIe
     std::vector<int> gm((NE + 1) * NGRP, -1);
     int nl = 0, nh = 0;
-    for (int k = 0; k < (NE + 1) * NGRP; k++)
+    const int kend = L.sh_n ? NE * NGRP : (NE + 1) * NGRP;  // INT8 shared expert: none of its INT4 groups (gmap -1)
+    for (int k = 0; k < kend; k++)
         if (p_.gcard[k] == p_.rank && !isc[k]) gm[k] = nl++;
     L.cexp.clear();
-    for (int k = 0; k < (NE + 1) * NGRP; k++)
+    for (int k = 0; k < kend; k++)
         if (p_.gcard[k] == p_.rank && isc[k]) { gm[k] = nl + nh++; L.cexp.push_back(k / NGRP); }
     L.ncold = nh;
     {  // the resident groups in VMM chunks (VRAM pressure while serving: vram_reclaim); hotness: the router prior
@@ -1822,6 +1842,11 @@ void Worker::alloc_rows(int n, Bufs& b, int nb) {
     b.gsel = (int*)dalloc((size_t)n * TOPK * 4);
     b.gw = (float*)dalloc((size_t)n * TOPK * 4);
     b.gsh = (float*)dalloc((size_t)n * 4);
+    if (sh_max_ > 0) {  // INT8 shared expert scratch over the MoE half's rows
+        b.shy = (float*)dalloc((size_t)n * 2 * sh_max_ * 4);
+        b.sha = (bf16*)dalloc((size_t)n * sh_max_ * 2);
+        b.shz = (float*)dalloc((size_t)n * H * 4);
+    }
     n = n0;
     if (has_mtp_) {
         // MTP scratch aliases trunk buffers that are free while the MTP block runs
@@ -1840,6 +1865,7 @@ void Worker::use(const Bufs& b) {
     proj2_ = b.proj2; ah_ = b.ah; ab_ = b.ab; part_ = b.part; y_ = b.y; qbuf_ = b.qbuf; rlog_ = b.rlog; yd_ = b.yd;
     pler_ = b.pler; pleh_ = b.pleh; gsel_ = b.gsel; gw_ = b.gw; gsh_ = b.gsh; Rm_ = b.Rm; Rsave_ = b.Rsave;
     mtp_en_ = b.mtp_en; mtp_hn_ = b.mtp_hn; mtp_fe_ = b.mtp_fe; mtp_fh_ = b.mtp_fh;
+    shy_ = b.shy; sha_ = b.sha; shz_ = b.shz;
     brows_ = b.rows;
 }
 
@@ -4844,7 +4870,28 @@ void Worker::qsa_back(int slot) {
     q.L = nullptr;
 }
 
+// MoE of m rows: the routed experts (and the shared expert's INT4 groups) into part_, then the INT8 shared expert
 void Worker::moe(Layer& L, int m) {
+    moe_routed(L, m);
+    if (L.sh_n) shared8(L, m);
+}
+
+// INT8 shared expert (Layer::sh_n): part[t] += sigmoid(gate[t]) x down(silu(g) * u) over this rank's intermediate
+// columns, with the row kernels the router uses (prefill rows8, decode gemv_w8: the same split of every row in both)
+void Worker::shared8(Layer& L, int m) {
+    if (L.sh_n < 0) return;  // (this rank holds none of it)
+    CHECK(shy_ && sha_ && shz_, "flash: INT8 shared expert without its scratch buffers");
+    const int n = L.sh_n;
+    if (pf_) rows8(L.sh_gu, x_, H, shy_, 2 * n, m, st_);
+    else gemv_w8(L.sh_gu, x_, H, shy_, 2 * n, m, st_);
+    k_sh_act<<<m, 256, 0, st_>>>(shy_, n, sha_);
+    if (pf_) rows8(L.sh_dn, sha_, n, shz_, H, m, st_);
+    else gemv_w8(L.sh_dn, sha_, n, shz_, H, m, st_);
+    k_sh_add<<<m, 256, 0, st_>>>(part_, shz_, gsh_);
+    KCHK("shared8");
+}
+
+void Worker::moe_routed(Layer& L, int m) {
     static const int pfx = env_int("FLASH_PFX", 0);
     if (pf_ && !(pfx & 2)) {  // prefill: router GEMM, per-expert row lists, each expert group read once for its rows
         int ns = 4;
@@ -4995,6 +5042,7 @@ void Worker::moe(Layer& L, int m) {
         KCHK("k_jobs");
     } else {
         k_route2<<<1, NE, 0, st_>>>(rlog_, m, L.gmap, L.groups, jobs_, jw_, njobs_, RS, L.stats, ctab(L), L.ndev, coldcnt_);
+        if (L.sh_n) k_gsh_rows<<<1, 32, 0, st_>>>(rlog_, RS, gsh_, m);  // (k_route2 keeps the shared gate to itself)
     }
     }
     // grid over the worst-case job count of this card (blocks past *njobs exit)

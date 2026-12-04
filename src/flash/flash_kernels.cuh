@@ -6429,6 +6429,26 @@ __global__ void __launch_bounds__(128) k_moe_dn_slot(const PfJob* __restrict__ j
         }
     }
 }
+// ---- INT8 shared expert (Worker::shared8): y = [gate n][up n] per row -> a = bf16(silu(gate) * up); part += gsh * z
+__global__ void k_sh_act(const float* __restrict__ y, int n, bf16* __restrict__ a) {
+    const int t = blockIdx.x;
+    const float* yr = y + (size_t)t * 2 * n;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) a[(size_t)t * n + j] = __float2bfloat16(silu(yr[j]) * yr[n + j]);
+}
+__global__ void k_sh_add(float* __restrict__ part, const float* __restrict__ z, const float* __restrict__ gsh) {
+    const int t = blockIdx.x;
+    const float w = gsh[t];
+    for (int d = threadIdx.x; d < H; d += blockDim.x) part[(size_t)t * H + d] += w * z[(size_t)t * H + d];
+}
+// shared gate sigmoid(router row NE) from nsplit K-slices of the router logits [nsplit][MAXM][RROWS] (the k_route2
+// path, which does not write gsh)
+__global__ void k_gsh_rows(const float* __restrict__ lg, int nsplit, float* __restrict__ gsh, int m) {
+    const int t = threadIdx.x;
+    if (t >= m) return;
+    float x = 0.f;
+    for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + t) * RROWS + NE];
+    gsh[t] = sigm(x);
+}
 // part[t] = shared slot + the row's TOPK routed slots (k order): every element written, no memset
 // slot windows (slots.cut): only this window's slots, window 0 stores, later windows add (fixed order: windows, then
 // shared + k order inside a window)
