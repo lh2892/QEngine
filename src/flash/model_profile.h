@@ -18,13 +18,14 @@ struct ModelProfile {
     int q_heads, v_heads;    // num_attention_heads, linear_num_value_heads
     int lowrank;             // hc_lowrank
     int ngram_rows;          // rows of one n-gram table shard (ple_embedding.ngram_embedding.shard_i)
+    int native_ctx;          // trained context (max_position_embeddings): YaRN only above it
     bool tp3;                // the head counts split over 3 tensor-parallel ranks
 };
 
 #if QE_FLASH_MODEL == 0
-constexpr ModelProfile kModel{"Qwen3.8-Flash-Next", "qwen4_exp", "", 2560, 48, 512, 10, 640, 24, 48, 320, 2500012, true};
+constexpr ModelProfile kModel{"Qwen3.8-Flash-Next", "qwen4_exp", "", 2560, 48, 512, 10, 640, 24, 48, 320, 2500012, 262144, true};
 #elif QE_FLASH_MODEL == 1
-constexpr ModelProfile kModel{"Qwen4-35B-A3B", "qwen4_moe", "35", 2048, 40, 256, 8, 512, 16, 32, 256, 1250028, false};
+constexpr ModelProfile kModel{"Qwen4-35B-A3B", "qwen4_moe", "35", 2048, 40, 256, 8, 512, 16, 32, 256, 1250028, 1048576, false};
 #else
 #error "QE_FLASH_MODEL: 0 (Qwen3.8-Flash-Next) or 1 (Qwen4-35B-A3B)"
 #endif

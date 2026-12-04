@@ -121,7 +121,9 @@ FAMILIES = {
 # Qwen4-35B-A3B (qwen4_moe): the Flash-Next architecture at a smaller size, served by the Flash-Next engine built for its
 # sizes (libqflash35, src/flash/model_profile.h); the family stays qwen38-flash-next (same tokenizer, tool format,
 # cleanups), these keys differ. TP on 2 or 4 cards: equal expert-group split.
-QWEN4_35B = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash35.so", split="")
+# own_template: the model's chat_template.jinja (Qwen4 format: effort / tools in a system turn of their own, <think>
+# without newlines, reasoning kept in the history), rendered through app.qwen4_template_kwargs
+QWEN4_35B = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash35.so", split="", own_template=True)
 
 
 class Profile:
@@ -181,6 +183,11 @@ class Profile:
     @property
     def is_flash(self):
         return self.family == "qwen38-flash-next"
+
+    @property
+    def is_qwen4(self):
+        """Qwen4-35B-A3B: the Flash-Next family with the Qwen4 chat template"""
+        return self.model_type.startswith("qwen4_moe")
 
     def sampling(self, thinking, temperature=None, top_p=None, top_k=None, min_p=None, presence_penalty=None):
         """Server defaults of one mode for requests without them: command line > the model card's for this mode. An

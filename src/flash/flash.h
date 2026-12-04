@@ -153,7 +153,9 @@ long long kv_ram_plan();
 // YaRN RoPE scaling (opt-in; model card: rope_type yarn, factor 4.0, original_max_position_embeddings 262144):
 // FLASH_YARN=<factor> (0 / 1: off), else the factor the caller set for a context above the native one (context /
 // 262,144; set_yarn_factor before the Workers are made). Contexts above 262,144 need FLASH_KV=ram.
-constexpr int NATIVE_CTX = 262144;
+// NATIVE_CTX: the trained context (YaRN only above it; Flash-Next 262,144, Qwen4-35B 1,048,576). VRAM_CTX: the
+// largest context with the KV pool in VRAM (above it FLASH_KV=ram), 262,144 for both
+constexpr int NATIVE_CTX = kModel.native_ctx, VRAM_CTX = 262144;
 void set_yarn_factor(double f);
 // host memory the engine will register after load (the archive + pinned-prefix budget, issue #3): its GPU mappings
 // cost FLASH_PIN_VRAM_MB_PER_GB (2.0, measured: 4 KB GPU pages, THP or not) per GB on every card, charged to the

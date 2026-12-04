@@ -1422,9 +1422,13 @@ class Generator:
                   "tokens): budgets are ignored and max_tokens may end inside <think>", flush=True)
         # how the template renders reasoning_effort (the key of a per-effort budget map; issue #4)
         probe = [{"role": "user", "content": "probe"}]
-        self.effort_rules = probe_rules(
-            lambda e: self.tmpl.render([dict(m) for m in probe], None, enable_thinking=True, reasoning_effort=e),
-            log=lambda m: print(m, flush=True))
+        if getattr(prof, "is_qwen4", False):  # its template's levels are known (the probe would read effort off as a level)
+            from think_budget import QWEN4_RULES
+            self.effort_rules = QWEN4_RULES
+        else:
+            self.effort_rules = probe_rules(
+                lambda e: self.tmpl.render([dict(m) for m in probe], None, enable_thinking=True, reasoning_effort=e),
+                log=lambda m: print(m, flush=True))
         self.budget_map = BudgetMap.parse(getattr(args, "thinking_budget", 0))
         if self.can_force:
             for line in budget_banner(self.budget_map, self.effort_rules):
@@ -1655,6 +1659,17 @@ class Generator:
                 else:
                     kw["enable_thinking"] = think
                     text += "" if think else "</think>"
+            elif getattr(self.profile, "is_qwen4", False):
+                # Qwen4-35B-A3B: its own template (efforts mapped, qwen4_template_kwargs); the loop guard's thinking turn on a
+                # no-think request opens the generation prompt's empty block (the system turn still says effort off: the
+                # cached prefix holds)
+                kw = qwen4_template_kwargs(kw)
+                text = self.tmpl.render(r_msgs, r_tools, **kw)
+                if guard and guard_think and getattr(self.args, "loop_guard_think", 0) > 0 and kw.get("enable_thinking") is False \
+                        and self.can_force and text.endswith(QWEN4_EMPTY_THINK):
+                    text = text[:-len("</think>")]
+                    kw["enable_thinking"] = True
+                    guard["think"] = self.args.loop_guard_think
             elif getattr(self.profile, "is_gptoss", False):
                 # gpt-oss always reasons: thinking off = the lowest effort (the template has no off switch)
                 kw = dict(kw)
@@ -3774,6 +3789,24 @@ def is_no_effort(e):
 
 
 EMPTY_THINK = "<think>\n\n</think>\n\n"  # the template's generation prompt with enable_thinking=false
+QWEN4_EMPTY_THINK = "<think></think>"  # the same in the Qwen4 template
+# Qwen4 template efforts: xhigh / high (its default) / low / off; it raises on anything else and on off together with
+# enable_thinking=true. The server's names map onto them (medium -> high, max -> xhigh, minimal -> low, none -> off).
+QWEN4_EFFORTS = {"xhigh": "xhigh", "max": "xhigh", "high": "high", "medium": "high", "low": "low", "minimal": "low",
+                 "off": "off", "none": "off"}
+
+
+def qwen4_template_kwargs(kw):
+    """template variables for the Qwen4 template: thinking off (enable_thinking false or an effort off / none) renders
+    as enable_thinking=false alone; an effort the template does not know becomes its default (high), never an error"""
+    kw = dict(kw)
+    eff = kw.pop("reasoning_effort", None)
+    e = QWEN4_EFFORTS.get(str(eff).strip().lower(), "high") if eff is not None else None
+    if kw.get("enable_thinking") is False or e == "off":
+        kw["enable_thinking"] = False
+    elif e is not None:
+        kw["reasoning_effort"] = e
+    return kw
 
 
 def guard_budget(ids, budget, src):

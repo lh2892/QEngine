@@ -134,6 +134,10 @@ class EffortRules:
 # (client aliases: Anthropic effort max / vLLM-SGLang buckets; without them max and minimal would render as medium)
 QWEN_RULES = EffortRules("qwen3.8", ("low", "medium", "xhigh"), "xhigh", "medium", {"high": "xhigh"},
                          {"max": "xhigh", "minimal": "low"})
+# Qwen4-35B-A3B chat_template.jinja: xhigh / high (default) / low (+ off = thinking off); the server maps medium to high
+# and max / minimal as for Qwen3.8 (app.qwen4_template_kwargs), so a budget map keys on these three
+QWEN4_RULES = EffortRules("qwen4", ("low", "high", "xhigh"), "high", "high", {"medium": "high"},
+                          {"max": "xhigh", "minimal": "low"})
 # GLM-5.3-Flash chat_template.jinja: `reasoning_effort in ['low', 'high'] else 'max'` ("Reasoning Effort: Max")
 GLM_RULES = EffortRules("glm-5.3", ("low", "high", "max"), "max", "max", client={"minimal": "low"})
 # [gptoss-rel1-effort] gpt-oss chat_template.jinja: "Reasoning: " + reasoning_effort (unset = medium), every value written
