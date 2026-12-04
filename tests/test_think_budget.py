@@ -431,7 +431,7 @@ def main():
     r = c.post("/v1/chat/completions", json={"model": name, "messages": msgs, "thinking_budget": 0}).json()
     p = [l for l in open(log) if l.startswith("P ")][-1].split()
     ptxt = tok.decode([int(x) for x in p[3:]], skip_special_tokens=False)
-    assert ptxt.endswith("<think>\n\n</think>\n\n"), ptxt[-60:]
+    assert ptxt.endswith(app.QWEN4_EMPTY_THINK if _is_qwen4(MODEL) else "<think>\n\n</think>\n\n"), ptxt[-60:]
     # 9. max_tokens 6: the bare close (3 tokens) after the first token, then the answer (the mock repeats its "\n\n")
     r = c.post("/v1/chat/completions", json={"model": name, "messages": msgs, "max_tokens": 6}).json()
     assert r["choices"][0]["finish_reason"] == "length" and r["usage"]["completion_tokens"] == 6, r

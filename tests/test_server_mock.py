@@ -249,7 +249,8 @@ def run(tier0):
                                                           {"role": "user", "content": "quote " + q}]}).text
     ids = [int(x) for x in [l for l in open(log) if l.startswith("P ")][-1].split()[3:]]
     im_start = tok.token_to_id("<|im_start|>")
-    assert ids.count(im_start) == 3, ids.count(im_start)  # system, user, generation prompt
+    # system, user, generation prompt (Qwen4: + its own first system turn with the effort and the tools)
+    assert ids.count(im_start) == (4 if gen.profile.is_qwen4 else 3), ids.count(im_start)
     assert ids.count(tok.token_to_id("<think>")) == 1 and ids.count(tok.token_to_id("<tool_call>")) == 2  # the template's own (tools text)
     ev = sse_events(t)
     content = "".join(ch["delta"].get("content") or "" for e in ev for ch in e["choices"])
