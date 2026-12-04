@@ -7510,12 +7510,19 @@ void Worker::spec_body(int k, bool lookup, int kd) {
     k_draft0<<<1, 32, 0, st_>>>(motok_, acc_, dr_);
     if (conf) {
         k_conf0<<<1, 32, 0, st_>>>(dconf_, acc_, cprod_, cgo_, em_, conf_tau_, conf_kmin_, conf_kmax_);
-        for (int j = 1; j < conf_kmax_; j++)
-            cond_if(cgo_, [&] {
+        // passes j < kmin always run (k_conf0 / k_conf_upd set go for them): captured straight into the step graph, as
+        // the fixed chain; only the optional passes sit behind a conditional node (a taken IF body cost ~85 us of idle
+        // GPU before its first kernel on 2 x 3090, Qwen4-35B trace: two per step at kmin 3)
+        static const bool cond_all = env_int("FLASH_MTP_COND_ALL", 0);
+        for (int j = 1; j < conf_kmax_; j++) {
+            auto pass = [&] {
                 k_setpos<<<1, 1, 0, st_>>>(mposd_, posd_, j - 1);
                 mtp_core(1, true, dr_ + j - 1, dr_ + j, nullptr);
                 k_conf_upd<<<1, 32, 0, st_>>>(dconf_, cprod_, cgo_, em_, conf_tau_, j, conf_kmin_, conf_kmax_);
-            });
+            };
+            if (j < conf_kmin_ && !cond_all) pass();
+            else cond_if(cgo_, pass);
+        }
         conf_head_ = false;
         k_next_conf<<<1, 32, 0, st_>>>(vtok_, otok_, acc_, dr_, em_);
         KCHK("k_next_conf");
