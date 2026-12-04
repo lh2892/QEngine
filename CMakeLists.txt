@@ -130,6 +130,12 @@ if(QE_FLASH35)
     target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
     add_dependencies(${t} qe_build_id)
   endforeach()
+  # 6-bit routed experts (prototype, decode kernels only: FLASH_PF=0 FLASH_MOE_G=0)
+  add_executable(flash_run35w6 src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+  target_compile_definitions(flash_run35w6 PRIVATE QE_FLASH_MODEL=1 QE_EXPERT_BITS=6)
+  target_include_directories(flash_run35w6 PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(flash_run35w6 PRIVATE CUDA::cudart CUDA::cuda_driver)
+  add_dependencies(flash_run35w6 qe_build_id)
 endif()
 
 # CPU unit tests of the comm rules and the exchange flag protocol (no GPU): ctest

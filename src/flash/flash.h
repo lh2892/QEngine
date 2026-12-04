@@ -228,7 +228,11 @@ struct HcW {     // one hyper-connection read: Wd (+ inject rows) and Wu, INT8 g
 constexpr int GRP = 128, NGRP = INTER / GRP;
 constexpr size_t GG_Q = (size_t)2 * GRP * H / 2, GG_S = (size_t)2 * GRP * (H / 128) * 2;
 constexpr size_t GD_Q = (size_t)H * GRP / 2, GD_S = (size_t)H * (GRP / 128) * 2;
-constexpr size_t GRP_BYTES = GG_Q + GG_S + GD_Q + GD_S;
+// 6-bit experts (kExpertBits 6): u = q + 32 in [0, 63], the low nibbles in the INT4 planes above (same fragment order),
+// the high 2 bits in planes of their own after them, one uint2 per uint4 of nibbles (k_hi_compact): of the uint4's word
+// d, value j (nibble j) at bit 8 (d % 2) + 2 j and value j + 4 at bit 16 + 8 (d % 2) + 2 j of uint2 component d / 2
+constexpr size_t GG_H = kExpertBits == 6 ? GG_Q / 2 : 0, GD_H = kExpertBits == 6 ? GD_Q / 2 : 0;
+constexpr size_t GRP_BYTES = GG_Q + GG_S + GD_Q + GD_S + GG_H + GD_H;
 constexpr int MAXJOB = 896;              // job lists: at least this (3 cards: >= the groups of any card, 2565 x 0.34 + margin);
                                          // a card with more local groups (2 cards: ~1283) sizes them by plan_groups
 constexpr int PF_SHJ = 64;               // prefill: rows per shared-expert job (the shared expert sees every row)
@@ -236,7 +240,13 @@ constexpr int MAXJOB_PF = 3072;  // prefill jobs: (expert, 64-row chunk, local g
 struct MoeJob {            // device descriptor of one local expert group
     const uint4* gq; const __half* gs;
     const uint4* dq; const __half* ds;
+    const uint2* gh; const uint2* dh;  // 6-bit experts: the high-bit planes (kExpertBits 6), else unused
 };
+// the high-bit plane pointers of a group at b (every job builder, after gq / gs / dq / ds)
+__host__ __device__ inline void moejob_hi(MoeJob& jb, const char* b) {
+    jb.gh = reinterpret_cast<const uint2*>(b + GG_Q + GG_S + GD_Q + GD_S);
+    jb.dh = reinterpret_cast<const uint2*>(b + GG_Q + GG_S + GD_Q + GD_S + GG_H);
+}
 // Dynamic expert cache (cold groups, see Worker::ec_*): the kernels resolve a cold local group ci (gmap index >= ndev)
 // through a device pointer table, entry = device slot address, or host-mapped address | 1 (served zero-copy over
 // PCIe); every read sets touch[ci] (host-mapped bytes: the host sees which cold groups each launch used).

@@ -9,6 +9,13 @@
 #ifndef QE_FLASH_MODEL
 #define QE_FLASH_MODEL 0
 #endif
+// routed expert weights: 4 (INT4 g128, every path) or 6 (6-bit g128 prototype: libqflash35w6 / flash_run35w6; only the
+// m <= 32 decode kernels k_moe_gu / k_moe_dn read it, so the engine needs FLASH_PF=0 and FLASH_MOE_G=0)
+#ifndef QE_EXPERT_BITS
+#define QE_EXPERT_BITS 4
+#endif
+constexpr int kExpertBits = QE_EXPERT_BITS;
+static_assert(kExpertBits == 4 || kExpertBits == 6, "QE_EXPERT_BITS: 4 or 6");
 
 struct ModelProfile {
     const char* name;        // for messages
