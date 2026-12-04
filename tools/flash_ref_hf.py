@@ -17,6 +17,60 @@ import argparse, json, os, sys, time
 import numpy as np
 
 
+class _Ckpt:
+    """tensor name -> tensor read from the checkpoint's safetensors files (read on demand, nothing kept)"""
+    def __init__(self, d):
+        from safetensors import safe_open
+        self.d = d
+        idx = os.path.join(d, "model.safetensors.index.json")
+        self.where = json.load(open(idx))["weight_map"]
+        self.h = {}
+        self.safe_open = safe_open
+
+    def get(self, k):
+        f = self.where[k]
+        if f not in self.h:
+            self.h[f] = self.safe_open(os.path.join(self.d, f), "pt")
+        return self.h[f].get_tensor(k)
+
+    def keys(self, pre):
+        return [k for k in self.where if k.startswith(pre)]
+
+
+def _load(mod, prefix, ck, skip=()):
+    """materialize mod's parameters / buffers (meta) from the checkpoint names prefix + name (assign: no copies)"""
+    sd = {}
+    for n, _ in list(mod.named_parameters()) + list(mod.named_buffers()):
+        k = prefix + n
+        if any(s in n for s in skip):
+            continue
+        if k in ck.where:
+            sd[n] = ck.get(k)
+    mod.load_state_dict(sd, strict=False, assign=True)
+
+
+class _ShardEmbedding:
+    """stands in for the PLE n-gram nn.Embedding (20B rows of BF16 on Qwen4-35B): reads only the rows asked for from
+    the checkpoint's shards (ngram_embedding.shard_<i>.weight, [rows][dim] each)"""
+    def __init__(self, ck, prefix):
+        import torch
+        self.ck, self.prefix, self.torch = ck, prefix, torch
+        t0 = ck.get(prefix + "shard_0.weight")
+        self.rows, self.dim = t0.shape
+        self.cache = {}
+
+    def __call__(self, ids):
+        torch = self.torch
+        flat = ids.reshape(-1).tolist()
+        out = torch.empty(len(flat), self.dim, dtype=torch.bfloat16)
+        for j, r in enumerate(flat):
+            s, i = divmod(int(r), self.rows)
+            if s not in self.cache:
+                self.cache[s] = self.ck.get(f"{self.prefix}shard_{s}.weight")  # one shard (~0.3 GB), kept while used
+            out[j] = self.cache[s][i]
+        return out.reshape(*ids.shape, self.dim)
+
+
 def run_ref(a):
     import torch
     from transformers import AutoConfig, AutoModelForImageTextToText
@@ -25,20 +79,49 @@ def run_ref(a):
     cfg = AutoConfig.from_pretrained(a.model)
     t = cfg.text_config
     t0 = time.time()
-    model = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16, device_map="cpu")
+    ck = _Ckpt(a.model)
+    # the model on the meta device: the trunk outside the decoder layers is loaded now, each decoder layer just before it
+    # runs (and dropped after), the n-gram embedding row by row: ~one layer of RAM instead of the whole BF16 model
+    with torch.device("meta"):
+        model = AutoModelForImageTextToText.from_config(cfg, dtype=torch.bfloat16)
     model.eval()
-    print(f"loaded in {time.time() - t0:.0f} s", flush=True)
     lm = model.model.language_model
     layers = lm.layers
+    for n, m in lm.named_children():
+        if n != "layers":
+            _load(m, f"model.language_model.{n}.", ck)
+    _load(model.lm_head, "lm_head.", ck)
+    # computed buffers (rotary inv_freq, ...) are not in the checkpoint: rebuild those modules on the CPU
+    with torch.device("cpu"):
+        lm.rotary_emb = type(lm.rotary_emb)(config=t)
+    ngram_pre = None
+    for i, layer in enumerate(layers):
+        if getattr(layer, "ple", None) is not None:
+            ngram_pre = f"model.language_model.layers.{i}.ple.ple_embedding.ngram_embedding."
+            layer.ple.ple_embedding.ngram_embedding = _ShardEmbedding(ck, ngram_pre)
     res = [None] * len(layers)
 
-    def hook(i):
-        def f(_m, _inp, out):
-            h = out[0] if isinstance(out, tuple) else out
-            res[i] = h[0].float().cpu().numpy()  # [tokens][4 x hidden]
+    def pre(i):
+        def f(m, _inp):
+            _load(m, f"model.language_model.layers.{i}.", ck, skip=("ngram_embedding",))
+            left = [n for n, p in list(m.named_parameters()) + list(m.named_buffers()) if p.device.type == "meta"]
+            assert not left, f"layer {i}: not in the checkpoint: {left[:6]}"
         return f
 
-    hs = [layers[i].register_forward_hook(hook(i)) for i in range(len(layers))]
+    def hook(i):
+        def f(m, _inp, out):
+            h = out[0] if isinstance(out, tuple) else out
+            res[i] = h[0].float().cpu().numpy()  # [tokens][4 x hidden]
+            m.to("meta")
+            print(f"  layer {i}", flush=True)
+        return f
+
+    left = [n for n, p in list(lm.named_parameters()) + list(lm.named_buffers())
+            if p.device.type == "meta" and not n.startswith("layers.")]
+    assert not left, f"trunk tensors not in the checkpoint: {left[:6]}"
+    print(f"set up in {time.time() - t0:.0f} s", flush=True)
+    hs = [layers[i].register_forward_pre_hook(pre(i)) for i in range(len(layers))]
+    hs += [layers[i].register_forward_hook(hook(i)) for i in range(len(layers))]
     t0 = time.time()
     with torch.no_grad():
         out = model(input_ids=torch.tensor([ids]), use_cache=False)
