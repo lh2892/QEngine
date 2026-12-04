@@ -3723,9 +3723,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     if (e->ng <= kMaxTp && par != flash_pp::Par::PP) e->plans = make_plan(e->ng, wts);
     std::vector<int> draft_ids;
-    if (FILE* f = fopen((model + "/token_rank.bin").c_str(), "rb")) {
-        draft_ids.resize(65536);
-        draft_ids.resize(fread(draft_ids.data(), 4, 65536, f));
+    if (FILE* f = fopen((model + "/token_rank.bin").c_str(), "rb")) {  // MTP draft vocabulary (FLASH_DRAFT_V ids, 0: off)
+        const int nd = std::max(0, env_int("FLASH_DRAFT_V", 65536));
+        draft_ids.resize(nd);
+        draft_ids.resize(nd ? fread(draft_ids.data(), 4, nd, f) : 0);
         fclose(f);
     }
     std::vector<std::vector<int>> cold;
