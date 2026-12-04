@@ -80,10 +80,17 @@ def _synthetic(name, text):
     return path
 
 
+def _is_qwen4(d):  # Qwen4-35B-A3B: the server renders its own template with known rules (tb.QWEN4_RULES), no probe
+    try:
+        return json.load(open(os.path.join(d, "config.json"))).get("model_type", "").startswith("qwen4_moe")
+    except (OSError, ValueError):
+        return False
+
+
 TEMPLATES = [  # (label, path, rules): the chat templates the server may render with
     ("qwen38_syssafe (server default, both Qwen models)",
      os.path.join(HERE, "..", "server", "templates", "qwen38_syssafe.jinja"), "qwen"),
-    ("model dir own (QE_MOCK_MODEL)", os.path.join(MODEL, "chat_template.jinja"), "qwen"),
+    ("model dir own (QE_MOCK_MODEL)", os.path.join(MODEL, "chat_template.jinja"), "qwen4" if _is_qwen4(MODEL) else "qwen"),
     ("GLM-5.3-Flash effort lines (synthetic)", _synthetic("glm_like.jinja", GLM_LIKE), "glm"),
     ("no effort rendered (synthetic)", _synthetic("no_effort.jinja", NO_EFFORT), "raw"),
 ] + [(f"{label} (skipped if missing)", path, rules) for label, path, rules in (  # real files, where present
@@ -234,6 +241,16 @@ def effort_units():
             print(f"  template {label}: {path} missing, skipped")
             continue
         t = app.Template(path)
+        if kind == "qwen4":  # every effort through the server's mapping renders, at the rule set's level
+            R = tb.QWEN4_RULES
+            for e in tb.PROBE_EFFORTS + ("LOW", "", "off"):
+                kw = R.client_effort({"enable_thinking": True, **({"reasoning_effort": e} if e is not None else {})})
+                text = t.render([dict(x) for x in msgs], None, **app.qwen4_template_kwargs(kw))
+                off = isinstance(e, str) and e.strip().lower() in ("none", "off")
+                lv = "off" if off else (R.level(kw.get("reasoning_effort")) if e not in (None, "") else R.unset)
+                assert f"Reasoning effort is set to {lv}." in text, (label, e, lv, text[:120])
+            print(f"  template {label}: {R.describe()} (server mapping, no probe)")
+            continue
         rules = tb.probe_rules(lambda e: t.render([dict(x) for x in msgs], None, enable_thinking=True,
                                                   reasoning_effort=e))
         glm = kind == "glm"

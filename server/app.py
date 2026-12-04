@@ -3801,7 +3801,9 @@ def qwen4_template_kwargs(kw):
     as enable_thinking=false alone; an effort the template does not know becomes its default (high), never an error"""
     kw = dict(kw)
     eff = kw.pop("reasoning_effort", None)
-    e = QWEN4_EFFORTS.get(str(eff).strip().lower(), "high") if eff is not None else None
+    # exact names, as the template and the budget rules (QWEN4_RULES.level) compare them: "LOW" is the default level;
+    # only the off / none spellings are case-insensitive (template_kwargs already turns any `none` into thinking off)
+    e = None if eff is None else QWEN4_EFFORTS.get(str(eff)) or ("off" if str(eff).strip().lower() in ("off", "none") else "high")
     if kw.get("enable_thinking") is False or e == "off":
         kw["enable_thinking"] = False
     elif e is not None:
