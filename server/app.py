@@ -1664,6 +1664,8 @@ class Generator:
                 # no-think request opens the generation prompt's empty block (the system turn still says effort off: the
                 # cached prefix holds)
                 kw = qwen4_template_kwargs(kw)
+                if not r_msgs:  # (the Qwen3.8 template raises this itself; Qwen4's renders an empty conversation): HTTP 400
+                    raise jinja2.TemplateError("No messages provided.")
                 text = self.tmpl.render(r_msgs, r_tools, **kw)
                 if guard and guard_think and getattr(self.args, "loop_guard_think", 0) > 0 and kw.get("enable_thinking") is False \
                         and self.can_force and text.endswith(QWEN4_EMPTY_THINK):

@@ -595,8 +595,10 @@ def main():
     eff_run("chat", {"reasoning_effort": "low"}, (45, "default"))
     th = gen.metrics.snapshot()["thinking"]
     got = {k: v - st0.get(k, 0) for k, v in th["budget_from"].items() if v - st0.get(k, 0)}
-    assert got == {"effort:low": 3, "effort:xhigh": 4, "request": 1, "off": 1, "default": 1}, got
-    assert th["budget_default"] == 45 and th["effort_rules"].startswith("qwen3.8"), th
+    want = ({"effort:low": 3, "effort:high": 3, "effort:xhigh": 2, "request": 1, "off": 1, "default": 1} if Q4 else
+            {"effort:low": 3, "effort:xhigh": 4, "request": 1, "off": 1, "default": 1})
+    assert got == want, got
+    assert th["budget_default"] == 45 and th["effort_rules"].startswith("qwen4" if Q4 else "qwen3.8"), th
     print("  thinking off: no forced close; plain 45: default; /api/stats budget_from", got)
     # 26b. enable_thinking null / 0: the template opens <think> (its test is `is false`), so the reply starts in reasoning on both APIs
     for v in (None, 0):
