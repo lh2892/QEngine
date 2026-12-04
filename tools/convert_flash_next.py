@@ -222,6 +222,33 @@ def rtn_int4(w, scale_dtype, search=True):
     return pack_rows(u), best_s.reshape(N, K // 128).to(scale_dtype), {"rel_err": rel, "rel_err_absmax": rel0}
 
 
+def rtn_bits(w, bits, scale_dtype, search=True):
+    """symmetric RTN at `bits` (4 or 6), group 128, clip search as rtn_int4; u = q + 2^(bits-1) -> (packed low
+    nibbles int32 [N, K/8], packed high bits (u >> 4, one nibble each; None for 4 bits), scale [N, K/128], stats).
+    bits 4 gives exactly rtn_int4's tensors."""
+    if bits == 4:
+        q, s, st = rtn_int4(w, scale_dtype, search)
+        return q, None, s, st
+    N, K = w.shape
+    qmax, qmin = 2 ** (bits - 1) - 1, -(2 ** (bits - 1))
+    g = w.float().reshape(N, K // 128, 128)
+    amax = g.abs().amax(-1, keepdim=True).clamp_min(1e-12)
+    best_err, best_s = None, None
+    for c in ([1.0, 0.95, 0.9, 0.85, 0.8, 0.75] if search else [1.0]):
+        s = (amax / qmax * c).to(scale_dtype).float().clamp_min(1e-30)
+        err = ((torch.clamp(torch.round(g / s), qmin, qmax) * s - g) ** 2).sum(-1, keepdim=True)
+        if best_err is None:
+            best_err, best_s = err, s
+        else:
+            m = err < best_err
+            best_err, best_s = torch.where(m, err, best_err), torch.where(m, s, best_s)
+    qv = torch.clamp(torch.round(g / best_s), qmin, qmax)
+    wf = w.float()
+    rel = (((qv * best_s).reshape(N, K) - wf).norm() / wf.norm().clamp_min(1e-12)).item()
+    u = (qv - qmin).to(torch.int32).reshape(N, K)
+    return pack_rows(u & 15), pack_rows(u >> 4), best_s.reshape(N, K // 128).to(scale_dtype), {"rel_err": rel}
+
+
 # ---------------------------------------------------------------- per-unit conversion
 QE_W8Q = os.environ.get("QE_W8Q", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "qe_w8q"))
 
@@ -250,7 +277,7 @@ def load_gptq(d, fn):
 
 
 def conv_layer(args):
-    L, src_dir, dst_dir, nverify, dense_dir, exp_dir, keep16, int8, shared16 = args
+    L, src_dir, dst_dir, nverify, dense_dir, exp_dir, keep16, int8, shared16, bits = args
     t0 = time.time()
     torch.set_num_threads(int(os.environ.get("QE_CONV_THREADS", "6")))
     S = Src(src_dir)
@@ -287,17 +314,24 @@ def conv_layer(args):
         assert tuple(gu.shape) == (NE, 2 * I, H) and tuple(dn.shape) == (NE, H, I), \
             ("fused experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
         errs = {"gate_proj": [], "up_proj": [], "down_proj": []}
+        gu_h = torch.empty_like(gu_q) if bits == 6 else None  # 6-bit: the high bits (weight_hi)
+        dn_h = torch.empty_like(dn_q) if bits == 6 else None
         for e in range(NE):
-            for nm, w, qd, sd, r0 in (("gate_proj", gu[e, :I], gu_q, gu_s, 0), ("up_proj", gu[e, I:], gu_q, gu_s, I),
-                                      ("down_proj", dn[e], dn_q, dn_s, 0)):
-                q, sc, st = rtn_int4(w, torch.float16)
+            for nm, w, qd, sd, hd, r0 in (("gate_proj", gu[e, :I], gu_q, gu_s, gu_h, 0), ("up_proj", gu[e, I:], gu_q, gu_s, gu_h, I),
+                                          ("down_proj", dn[e], dn_q, dn_s, dn_h, 0)):
+                q, qh, sc, st = rtn_bits(w, bits, torch.float16)
                 qd[e, r0:r0 + q.shape[0]] = q
                 sd[e, r0:r0 + q.shape[0]] = sc
+                if qh is not None:
+                    hd[e, r0:r0 + q.shape[0]] = qh
                 errs[nm].append(st["rel_err"])
         for nm, v in errs.items():
             v = torch.tensor(v)
             stats[f"experts.{nm}"] = {"rel_err_mean": v.mean().item(), "rel_err_max": v.max().item()}
-        stats["experts"] = "rtn int4 g128 (bf16 fused source)"
+        stats["experts"] = f"rtn {'6-bit' if bits == 6 else 'int4'} g128 (bf16 fused source)"
+        if bits == 6:
+            out[pre + "mlp.experts.gate_up_proj.weight_hi"] = gu_h
+            out[pre + "mlp.experts.down_proj.weight_hi"] = dn_h
         del gu, dn
     for e in range(NE if not fused_x else 0):
         b = f"{pre}mlp.experts.{e}."
@@ -335,8 +369,8 @@ def conv_layer(args):
         if shared16:
             out[f"{pre}mlp.shared_expert.{nm}.weight"] = w.contiguous()
             continue
-        q, s, st = rtn_int4(w, torch.float16)
-        sh[nm] = (q, s)
+        q, qh, s, st = rtn_bits(w, bits, torch.float16)
+        sh[nm] = (q, s, qh)
         stats[f"shared_expert.{nm}"] = st
     if shared16:
         stats["shared_expert"] = "bf16 (INT8 at load)"
@@ -345,6 +379,9 @@ def conv_layer(args):
         out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
         out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
         out[pre + "mlp.shared_expert.down_proj.weight_scale"] = sh["down_proj"][1]
+        if bits == 6:
+            out[pre + "mlp.shared_expert.gate_up_proj.weight_hi"] = torch.cat([sh["gate_proj"][2], sh["up_proj"][2]])
+            out[pre + "mlp.shared_expert.down_proj.weight_hi"] = sh["down_proj"][2]
     for k, v in dense.items():  # calibrated GDN / shared expert / PLE replace the RTN tensors of the same names
         base = k[len(pre):].rsplit(".", 1)[0]
         if k in out:  # shared expert: same shape / dtype as the RTN tensors
@@ -448,7 +485,7 @@ def conv_mtp_bf16(args):
 
 
 def conv_mtp(args):
-    src_dir, dst_dir = args
+    src_dir, dst_dir, bits = args
     t0 = time.time()
     torch.set_num_threads(16)
     S = Src(src_dir)
@@ -467,12 +504,16 @@ def conv_mtp(args):
             ("fused MTP experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
         part = {"gate_proj": lambda e: gu[e, :I], "up_proj": lambda e: gu[e, I:], "down_proj": lambda e: dn[e]}
         stats["mtp.experts_source"] = "fused gate_up_proj / down_proj"
+    gu_h = torch.empty_like(gu_q) if bits == 6 else None
+    dn_h = torch.empty_like(dn_q) if bits == 6 else None
     for e in range(NE):
         b = f"{pre}mlp.experts.{e}."
-        for nm, qd, sd, r0 in (("gate_proj", gu_q, gu_s, 0), ("up_proj", gu_q, gu_s, I), ("down_proj", dn_q, dn_s, 0)):
-            q, s, st = rtn_int4(part[nm](e) if fused else S.get(b + nm + ".weight"), torch.float16)
+        for nm, qd, sd, hd, r0 in (("gate_proj", gu_q, gu_s, gu_h, 0), ("up_proj", gu_q, gu_s, gu_h, I), ("down_proj", dn_q, dn_s, dn_h, 0)):
+            q, qh, s, st = rtn_bits(part[nm](e) if fused else S.get(b + nm + ".weight"), bits, torch.float16)
             qd[e, r0:r0 + q.shape[0]] = q
             sd[e, r0:r0 + q.shape[0]] = s
+            if qh is not None:
+                hd[e, r0:r0 + q.shape[0]] = qh
             errs[nm].append(st["rel_err"])
             errs0[nm].append(st["rel_err_absmax"])
     for nm in errs:
@@ -483,11 +524,17 @@ def conv_mtp(args):
     out[pre + "mlp.experts.gate_up_proj.weight_scale"] = gu_s
     out[pre + "mlp.experts.down_proj.weight_packed"] = dn_q
     out[pre + "mlp.experts.down_proj.weight_scale"] = dn_s
+    if bits == 6:
+        out[pre + "mlp.experts.gate_up_proj.weight_hi"] = gu_h
+        out[pre + "mlp.experts.down_proj.weight_hi"] = dn_h
     sh = {}
     for nm in ("gate_proj", "up_proj", "down_proj"):
-        q, s, st = rtn_int4(S.get(f"{pre}mlp.shared_expert.{nm}.weight"), torch.float16)
-        sh[nm] = (q, s)
+        q, qh, s, st = rtn_bits(S.get(f"{pre}mlp.shared_expert.{nm}.weight"), bits, torch.float16)
+        sh[nm] = (q, s, qh)
         stats[f"mtp.shared_expert.{nm}"] = st
+    if bits == 6:
+        out[pre + "mlp.shared_expert.gate_up_proj.weight_hi"] = torch.cat([sh["gate_proj"][2], sh["up_proj"][2]])
+        out[pre + "mlp.shared_expert.down_proj.weight_hi"] = sh["down_proj"][2]
     out[pre + "mlp.shared_expert.gate_up_proj.weight_packed"] = torch.cat([sh["gate_proj"][0], sh["up_proj"][0]])
     out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
     out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
@@ -616,6 +663,9 @@ def main():
     ap.add_argument("--index-from", default="", help="checkpoint dir whose index entries for the files not written here "
                     "(base, vision, MTP, n-gram; with --skip-base / --skip-mtp) are merged into this index (server/vision.py "
                     "resolves tensors through it)")
+    ap.add_argument("--expert-bits", type=int, default=4, choices=(4, 6), help="routed experts (and the INT4-group shared "
+                    "experts, MTP included): 4 = INT4 g128; 6 = 6-bit g128 (weight_packed low nibbles + weight_hi, the "
+                    "6-bit engine build)")
     ap.add_argument("--shared-bf16", action="store_true", help="keep the trunk's shared experts BF16 (the engine: INT8 "
                     "g128 on its dense row kernels instead of INT4 groups; the MTP block keeps its INT4 copy)")
     ap.add_argument("--experts-gptq", default="", help="dir of experts_L<l>.safetensors (qfn_gptq.py experts): calibrated "
@@ -698,9 +748,10 @@ def main():
 
     t0 = time.time()
     with ProcessPoolExecutor(a.workers) as ex:
-        futs = [ex.submit(conv_layer, (L, a.src, a.dst, a.verify, a.dense_gptq, a.experts_gptq, keep16, int8, a.shared_bf16)) for L in layers]
+        futs = [ex.submit(conv_layer, (L, a.src, a.dst, a.verify, a.dense_gptq, a.experts_gptq, keep16, int8, a.shared_bf16, a.expert_bits)) for L in layers]
         fb = None if a.skip_base else ex.submit(conv_base, (a.src, a.dst))
-        fm = None if a.skip_mtp else ex.submit(conv_mtp if a.mtp_int4 else conv_mtp_bf16, (a.src, a.dst))
+        fm = None if a.skip_mtp else (ex.submit(conv_mtp, (a.src, a.dst, a.expert_bits)) if a.mtp_int4 else
+                                      ex.submit(conv_mtp_bf16, (a.src, a.dst)))
         fm2 = ex.submit(conv_mtp_bf16, (a.src, a.dst)) if (a.mtp_int4 and not a.skip_mtp) else None
         for fu in futs:
             L, fn, keys, st, dt = fu.result()
