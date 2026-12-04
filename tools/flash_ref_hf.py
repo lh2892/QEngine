@@ -217,6 +217,13 @@ def run_ref(a):
             else:
                 object.__setattr__(emb, "ngram_embedding", _ShardEmbedding(ck, ngram_pre))
     res = [None] * len(layers)
+    route = [None] * len(layers)  # top-k experts per row of the prompt forward ([rows][k], descending)
+
+    def rhook(i):
+        def f(_m, _inp, out):
+            if route[i] is None:
+                route[i] = out[2].cpu().numpy().astype(np.int32)
+        return f
 
     def pre(i):
         def f(m, _inp):
@@ -240,6 +247,7 @@ def run_ref(a):
     assert not left, f"trunk tensors not in the checkpoint: {left[:6]}"
     print(f"set up in {time.time() - t0:.0f} s", flush=True)
     hs = [layers[i].register_forward_pre_hook(pre(i)) for i in range(len(layers))]
+    hs += [layers[i].mlp.gate.register_forward_hook(rhook(i)) for i in range(len(layers))]
     hs += [layers[i].register_forward_hook(hook(i)) for i in range(len(layers))]
     t0 = time.time()
     with torch.no_grad():
@@ -259,6 +267,7 @@ def run_ref(a):
     r = np.stack(res).astype(np.float32)
     assert r.shape == (t.num_hidden_layers, len(ids), 4 * t.hidden_size), r.shape
     r.tofile(os.path.join(a.out, "resid.f32"))
+    np.stack(route).tofile(os.path.join(a.out, "route.i32"))  # [layers][rows][k] int32 (flash_run FLASH_RDUMP order)
     lg = out.logits[0, -1].float().cpu().numpy().astype(np.float32)
     lg.tofile(os.path.join(a.out, "logits.f32"))
     json.dump({"model": os.path.abspath(a.model), "ids": ids, "layers": t.num_hidden_layers, "hidden": t.hidden_size,
