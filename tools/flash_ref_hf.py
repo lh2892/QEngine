@@ -114,9 +114,9 @@ def run_ref(a):
     def hook(i):
         def f(m, _inp, out):
             h = out[0] if isinstance(out, tuple) else out
-            res[i] = h[0].float().cpu().numpy()  # [tokens][4 x hidden]
+            if res[i] is None:  # the prompt forward (greedy steps after it: not recorded)
+                res[i] = h[0].float().cpu().numpy()  # [tokens][4 x hidden]
             m.to("meta")
-            print(f"  layer {i}", flush=True)
         return f
 
     left = [n for n, p in list(lm.named_parameters()) + list(lm.named_buffers())
@@ -128,9 +128,17 @@ def run_ref(a):
     t0 = time.time()
     with torch.no_grad():
         out = model(input_ids=torch.tensor([ids]), use_cache=False)
+        print(f"forward of {len(ids)} tokens in {time.time() - t0:.0f} s", flush=True)
+        # greedy continuation (no cache: every step reruns the whole sequence, streaming the layers again)
+        gen, seq = [], list(ids) + [int(out.logits[0, -1].argmax())]
+        gen.append(seq[-1])
+        for _ in range(a.gen - 1):
+            o2 = model(input_ids=torch.tensor([seq]), use_cache=False)
+            seq.append(int(o2.logits[0, -1].argmax()))
+            gen.append(seq[-1])
+            print(f"  generated {len(gen)}/{a.gen}", flush=True)
     for h in hs:
         h.remove()
-    print(f"forward of {len(ids)} tokens in {time.time() - t0:.0f} s", flush=True)
     os.makedirs(a.out, exist_ok=True)
     r = np.stack(res).astype(np.float32)
     assert r.shape == (t.num_hidden_layers, len(ids), 4 * t.hidden_size), r.shape
@@ -138,8 +146,10 @@ def run_ref(a):
     lg = out.logits[0, -1].float().cpu().numpy().astype(np.float32)
     lg.tofile(os.path.join(a.out, "logits.f32"))
     json.dump({"model": os.path.abspath(a.model), "ids": ids, "layers": t.num_hidden_layers, "hidden": t.hidden_size,
-               "vocab": int(lg.shape[0]), "top5": np.argsort(-lg)[:5].tolist()}, open(os.path.join(a.out, "meta.json"), "w"))
+               "vocab": int(lg.shape[0]), "top5": np.argsort(-lg)[:5].tolist(), "greedy": gen},
+              open(os.path.join(a.out, "meta.json"), "w"))
     print("top5", np.argsort(-lg)[:5].tolist())
+    print("greedy", ",".join(map(str, gen)))
 
 
 def compare(a):
@@ -157,14 +167,21 @@ def compare(a):
             tot = np.linalg.norm(d[li] - ref[li]) / max(np.linalg.norm(ref[li]), 1e-12)
             print(f"{li:5d}  {tot:16.4f}  {e.max():9.4f}  {cos.min():8.5f}")
     if a.logits:
-        lr = np.fromfile(os.path.join(a.compare, "logits.f32"), np.float32)
-        le = np.fromfile(a.logits, np.float32)[:lr.size]
+        # flash_run --logits holds card 0's vocabulary slice (ids 0 .. n-1): KL over that slice, both renormalized
+        le = np.fromfile(a.logits, np.float32)
+        lr = np.fromfile(os.path.join(a.compare, "logits.f32"), np.float32)[:le.size]
         def lsm(x):
             x = x.astype(np.float64) - x.max()
             return x - np.log(np.exp(x).sum())
         p, q = lsm(lr), lsm(le)
         kl = float((np.exp(p) * (p - q)).sum())
-        print(f"logits: KL(ref || engine) {kl:.4g}, top5 ref {np.argsort(-lr)[:5].tolist()} engine {np.argsort(-le)[:5].tolist()}")
+        print(f"logits (ids 0..{le.size - 1}): KL(ref || engine) {kl:.4g}, top5 ref {np.argsort(-lr)[:5].tolist()} "
+              f"engine {np.argsort(-le)[:5].tolist()}")
+    if a.gen_ids:
+        g = [int(x) for x in a.gen_ids.split(",") if x]
+        r = m.get("greedy", [])
+        n = next((i for i, (x, y) in enumerate(zip(g, r)) if x != y), min(len(g), len(r)))
+        print(f"greedy: {n} of {min(len(g), len(r))} tokens match the reference" + (f" (first difference at {n})" if n < min(len(g), len(r)) else ""))
 
 
 if __name__ == "__main__":
@@ -173,6 +190,8 @@ if __name__ == "__main__":
     ap.add_argument("--ids", default="")
     ap.add_argument("--out", default="refs/flash")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--gen", type=int, default=1, help="greedy tokens of the reference (each a full forward)")
+    ap.add_argument("--gen-ids", default="", help="compare: the engine's generated ids (comma list)")
     ap.add_argument("--compare", default="", help="a reference dir written by this tool")
     ap.add_argument("--dump", default="", help="flash_run FLASH_DUMP file")
     ap.add_argument("--logits", default="", help="flash_run --logits file (last prompt position)")
