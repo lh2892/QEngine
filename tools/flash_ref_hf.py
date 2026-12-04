@@ -9,8 +9,15 @@ FLASH_DUMP) and the logits of the last prompt position.
 
 Writes OUT/resid.f32 ([layers][tokens][4 x hidden] fp32), OUT/logits.f32 ([vocab] fp32, last position) and
 OUT/meta.json. The prompt is cut to the first 17 tokens (FLASH_DUMP holds the first prefill chunk of up to MAXP = 17
-rows). Needs transformers with the model's architecture (qwen4_moe: 5.26.0) and RAM for the BF16 weights, or a
-memory-limited run (the weights are memory-mapped; see --threads). MTP is not part of the HF model.
+rows). Needs transformers with the model's architecture (qwen4_moe: 5.26.0). The decoder layers are loaded one at a
+time (a few GB of RAM). MTP is not part of the HF model.
+
+--quant QEDIR: the same forward with the engine's weight values, in fp32, to separate the engine's own error from the
+quantization error: routed experts, shared expert and PLE key / value from the converted checkpoint QEDIR (INT4 g128),
+INT8 g128 (bf16 scales, round half even: quantize_w8) where the engine quantizes at load (DeltaNet in / out when
+stored BF16, attention q / k / v / o, router + shared gate, lm_head), the hyper-connection reads as the engine builds
+them (down + inject with the norm weight folded in, INT8 g128; up INT8 g64 fp16 scales) and the INT8 n-gram table.
+Not modelled: activation precision (fp16 / INT8 activations, FP8 KV cache) and the summation order.
 """
 import argparse, json, os, sys, time
 
@@ -37,7 +44,7 @@ class _Ckpt:
         return [k for k in self.where if k.startswith(pre)]
 
 
-def _load(mod, prefix, ck, skip=()):
+def _load(mod, prefix, ck, skip=(), fp32=False):
     """materialize mod's parameters / buffers (meta) from the checkpoint names prefix + name (assign: no copies)"""
     sd = {}
     for n, _ in list(mod.named_parameters()) + list(mod.named_buffers()):
@@ -45,8 +52,105 @@ def _load(mod, prefix, ck, skip=()):
         if any(s in n for s in skip):
             continue
         if k in ck.where:
-            sd[n] = ck.get(k)
+            t = ck.get(k)
+            sd[n] = t.float() if fp32 and t.is_floating_point() else t
     mod.load_state_dict(sd, strict=False, assign=True)
+
+
+# ---------------------------------------------------------------- the engine's weight values (--quant)
+def _deq4(packed, scale):
+    """compressed-tensors INT4 g128: int32 [N, K/8] (nibble j of word c = k 8c + j, u = q + 8) + scale [N, K/128]"""
+    import torch
+    p = packed.to(torch.int64) & 0xFFFFFFFF
+    u = (p.unsqueeze(-1) >> torch.arange(0, 32, 4)) & 0xF
+    q = u.reshape(packed.shape[0], -1).float() - 8.0
+    return q * scale.float().repeat_interleave(128, dim=-1)
+
+
+def _fq8(w, g=128, sdt=None):
+    """INT8 g`g` round trip as the engine computes it: scale = absmax / 127 rounded to sdt, q = rint(w / scale)"""
+    import torch
+    sdt = sdt or torch.bfloat16
+    N, K = w.shape
+    x = w.float().reshape(N, K // g, g)
+    sc = (x.abs().amax(-1, keepdim=True) / 127.0).to(sdt).float()
+    inv = torch.where(sc > 0, 1.0 / sc, torch.zeros_like(sc))
+    q = torch.clamp(torch.round(x * inv), -127, 127)
+    return (q * sc).reshape(N, K)
+
+
+def _quant_hc(hc, inject):
+    """hyper-connection read as the engine builds it (flash.cu hc_from, fused): D' = bf16(D (1 + w_norm)) INT8 g128,
+    applied here as D' / (1 + w) after the norm's own (1 + w); up INT8 g64 with fp16 scales"""
+    import torch
+    w1 = 1.0 + hc.hc_norm.weight.float()
+    for lin in [hc.input_mix_weight_down] + ([hc.block_inject_weight] if inject else []):
+        d = (lin.weight.float() * w1).to(torch.bfloat16).float()
+        lin.weight.data = _fq8(d) / w1
+    hc.input_mix_weight_up.weight.data = _fq8(hc.input_mix_weight_up.weight.float(), 64, torch.float16)
+
+
+def _quant_layer(m, i, qk):
+    """one decoder layer (fp32, loaded from the BF16 source) -> the engine's values"""
+    import torch
+    pre = f"model.language_model.layers.{i}."
+    ex = m.mlp.experts
+    for nm in ("gate_up_proj", "down_proj"):
+        pk, sc = qk.get(pre + f"mlp.experts.{nm}.weight_packed"), qk.get(pre + f"mlp.experts.{nm}.weight_scale")
+        w = getattr(ex, nm)
+        for e in range(w.shape[0]):
+            w.data[e] = _deq4(pk[e], sc[e])
+    sh = m.mlp.shared_expert
+    gu = _deq4(qk.get(pre + "mlp.shared_expert.gate_up_proj.weight_packed"), qk.get(pre + "mlp.shared_expert.gate_up_proj.weight_scale"))
+    n = sh.gate_proj.weight.shape[0]
+    sh.gate_proj.weight.data, sh.up_proj.weight.data = gu[:n].clone(), gu[n:].clone()
+    sh.down_proj.weight.data = _deq4(qk.get(pre + "mlp.shared_expert.down_proj.weight_packed"),
+                                     qk.get(pre + "mlp.shared_expert.down_proj.weight_scale"))
+    if getattr(m, "ple", None) is not None:
+        for nm in ("key_proj", "value_proj"):
+            getattr(m.ple, nm).weight.data = _deq4(qk.get(pre + f"ple.{nm}.weight_packed"), qk.get(pre + f"ple.{nm}.weight_scale"))
+    if hasattr(m, "linear_attn"):
+        la = m.linear_attn
+        for nm in ("in_proj_qkv", "in_proj_z", "out_proj"):
+            k = pre + f"linear_attn.{nm}.weight_packed"
+            lin = getattr(la, nm)
+            lin.weight.data = _deq4(qk.get(k), qk.get(pre + f"linear_attn.{nm}.weight_scale")) if k in qk.where else _fq8(lin.weight)
+    else:
+        sa = m.self_attn
+        for nm in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            lin = getattr(sa, nm)
+            lin.weight.data = _fq8(lin.weight)
+    # router + shared-expert gate: one INT8 matrix (router8)
+    m.mlp.gate.weight.data = _fq8(m.mlp.gate.weight)
+    m.mlp.shared_expert_gate.weight.data = _fq8(m.mlp.shared_expert_gate.weight)
+    _quant_hc(m.attn_hyper_connection, True)
+    _quant_hc(m.mlp_hyper_connection, True)
+
+
+class _ShardEmbeddingQ8(_ShardEmbedding):
+    """the INT8 n-gram table (ngram_int8.safetensors: U8 rows of dim int8 + fp16 scale), decoded as the engine does
+    (bf16(q * scale))"""
+    def __init__(self, ck, prefix):
+        import torch
+        self.ck, self.prefix, self.torch = ck, prefix, torch
+        t0 = ck.get(prefix + "shard_0")
+        self.rows, self.dim = t0.shape[0], t0.shape[1] - 2
+        self.cache = {}
+        self.weight = torch.empty(0)
+
+    def __call__(self, ids):
+        torch = self.torch
+        flat = ids.reshape(-1).tolist()
+        out = torch.empty(len(flat), self.dim)
+        for j, r in enumerate(flat):
+            s, i = divmod(int(r), self.rows)
+            if s not in self.cache:
+                self.cache[s] = self.ck.get(f"{self.prefix}shard_{s}")
+            row = self.cache[s][i]
+            q = row[:self.dim].view(torch.int8).float()
+            sc = row[self.dim:].clone().view(torch.float16).float()
+            out[j] = (q * sc).to(torch.bfloat16).float()
+        return out.reshape(*ids.shape, self.dim)
 
 
 class _ShardEmbedding:
@@ -81,17 +185,23 @@ def run_ref(a):
     t = cfg.text_config
     t0 = time.time()
     ck = _Ckpt(a.model)
+    qk = _Ckpt(a.quant) if a.quant else None
+    fp32 = qk is not None
+    dt = torch.float32 if fp32 else torch.bfloat16
     # the model on the meta device: the trunk outside the decoder layers is loaded now, each decoder layer just before it
     # runs (and dropped after), the n-gram embedding row by row: ~one layer of RAM instead of the whole BF16 model
     with torch.device("meta"):
-        model = AutoModelForImageTextToText.from_config(cfg, dtype=torch.bfloat16)
+        model = AutoModelForImageTextToText.from_config(cfg, dtype=dt)
     model.eval()
     lm = model.model.language_model
     layers = lm.layers
     for n, m in lm.named_children():
         if n != "layers":
-            _load(m, f"model.language_model.{n}.", ck)
-    _load(model.lm_head, "lm_head.", ck)
+            _load(m, f"model.language_model.{n}.", ck, fp32=fp32)
+    _load(model.lm_head, "lm_head.", ck, fp32=fp32)
+    if fp32:
+        _quant_hc(lm.hyper_connection_mixer, False)
+        model.lm_head.weight.data = _fq8(model.lm_head.weight)
     # computed buffers (rotary inv_freq, ...) are not in the checkpoint: rebuild those modules on the CPU
     with torch.device("cpu"):
         lm.rotary_emb = type(lm.rotary_emb)(config=t)
@@ -101,12 +211,17 @@ def run_ref(a):
             ngram_pre = f"model.language_model.layers.{i}.ple.ple_embedding.ngram_embedding."
             emb = layer.ple.ple_embedding
             del emb._modules["ngram_embedding"]  # a plain attribute: not an nn.Module, not moved by .to()
-            object.__setattr__(emb, "ngram_embedding", _ShardEmbedding(ck, ngram_pre))
+            if fp32:
+                object.__setattr__(emb, "ngram_embedding", _ShardEmbeddingQ8(qk, f"model.language_model.layers.{i}.ple.ple_embedding.ngram_q8."))
+            else:
+                object.__setattr__(emb, "ngram_embedding", _ShardEmbedding(ck, ngram_pre))
     res = [None] * len(layers)
 
     def pre(i):
         def f(m, _inp):
-            _load(m, f"model.language_model.layers.{i}.", ck, skip=("ngram_embedding",))
+            _load(m, f"model.language_model.layers.{i}.", ck, skip=("ngram_embedding",), fp32=fp32)
+            if fp32:
+                _quant_layer(m, i, qk)
             left = [n for n, p in list(m.named_parameters()) + list(m.named_buffers()) if p.device.type == "meta"]
             assert not left, f"layer {i}: not in the checkpoint: {left[:6]}"
         return f
@@ -190,6 +305,7 @@ if __name__ == "__main__":
     ap.add_argument("--ids", default="")
     ap.add_argument("--out", default="refs/flash")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--quant", default="", help="converted QEngine checkpoint: the reference with the engine's weight values (fp32)")
     ap.add_argument("--gen", type=int, default=1, help="greedy tokens of the reference (each a full forward)")
     ap.add_argument("--gen-ids", default="", help="compare: the engine's generated ids (comma list)")
     ap.add_argument("--compare", default="", help="a reference dir written by this tool")
