@@ -238,6 +238,10 @@ constexpr size_t GG_H = kExpertBits == 6 ? GG_Q / 2 : kExpertBits == 8 ? GG_Q : 
 constexpr size_t GD_H = kExpertBits == 6 ? GD_Q / 2 : kExpertBits == 8 ? GD_Q : 0;
 // a lane's high bits of one uint4 of nibbles: uint2 (6-bit, 2 bits per value) or uint4 (8-bit, a nibble per value)
 using HiVec = std::conditional<kExpertBits == 8, uint4, uint2>::type;
+// component i of a lane's high bits (both types compile in every build: if constexpr outside a template still checks
+// the branch not taken)
+__host__ __device__ __forceinline__ uint32_t hi_comp(const uint2& h, int i) { return i == 0 ? h.x : h.y; }
+__host__ __device__ __forceinline__ uint32_t hi_comp(const uint4& h, int i) { return i == 0 ? h.x : i == 1 ? h.y : i == 2 ? h.z : h.w; }
 constexpr size_t GRP_BYTES = GG_Q + GG_S + GD_Q + GD_S + GG_H + GD_H;
 constexpr int MAXJOB = 896;              // job lists: at least this (3 cards: >= the groups of any card, 2565 x 0.34 + margin);
                                          // a card with more local groups (2 cards: ~1283) sizes them by plan_groups

@@ -4779,8 +4779,8 @@ __device__ __forceinline__ void xh_dequant8(uint32_t q, uint32_t hq, uint32_t a[
 }
 // INT4, 6- or 8-bit A fragments of word q (0..3) of a lane's uint4 (hv: its high bits; unused for INT4)
 __device__ __forceinline__ void xh_dequant_w(uint32_t word, int q, HiVec hv, uint32_t a[4]) {
-    if constexpr (kExpertBits == 8) xh_dequant8(word, q == 0 ? hv.x : q == 1 ? hv.y : q == 2 ? hv.z : hv.w, a);
-    else if constexpr (kExpertBits == 6) xh_dequant6(word, q < 2 ? hv.x : hv.y, q & 1, a);
+    if constexpr (kExpertBits == 8) xh_dequant8(word, hi_comp(hv, q), a);
+    else if constexpr (kExpertBits == 6) xh_dequant6(word, hi_comp(hv, q >> 1), q & 1, a);
     else xh_dequant(word, a);
 }
 // gate_up of every job: one block per (16-row tile of the group's 256 GLU-interleaved rows, job), 4 warps split

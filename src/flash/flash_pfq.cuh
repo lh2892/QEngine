@@ -59,13 +59,13 @@ __device__ __forceinline__ uint32_t q_nib8(uint32_t q, uint32_t hq, int odd) {
 // q_dequant of the words of k32 step `pair` (0: words 0, 1; 1: words 2, 3) of a lane's uint4, h = their high bits
 __device__ __forceinline__ void q_dequant_w(uint32_t q0, uint32_t q1, const HiVec& h, int pair, uint32_t a[4]) {
     if constexpr (kExpertBits == 8) {
-        const uint32_t h0 = pair ? h.z : h.x, h1 = pair ? h.w : h.y;
+        const uint32_t h0 = hi_comp(h, 2 * pair), h1 = hi_comp(h, 2 * pair + 1);
         a[0] = q_nib8(q0, h0, 0);
         a[1] = q_nib8(q0, h0, 1);
         a[2] = q_nib8(q1, h1, 0);
         a[3] = q_nib8(q1, h1, 1);
     } else if constexpr (kExpertBits == 6) {
-        const uint32_t hw = pair ? h.y : h.x;
+        const uint32_t hw = hi_comp(h, pair);
         a[0] = q_nib6(q0, hw, 0);
         a[1] = q_nib6(q0, hw, 1);
         a[2] = q_nib6(q1, hw >> 8, 0);
