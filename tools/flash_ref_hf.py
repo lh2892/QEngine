@@ -86,7 +86,8 @@ def _quant_hc(hc, inject):
     w1 = 1.0 + hc.hc_norm.weight.float()
     for lin in [hc.input_mix_weight_down] + ([hc.block_inject_weight] if inject else []):
         d = (lin.weight.float() * w1).to(torch.bfloat16).float()
-        lin.weight.data = _fq8(d) / w1
+        # (1 + w) = 0: the norm zeroes that input channel, so its weight column never contributes (division guarded)
+        lin.weight.data = torch.where(w1 != 0, _fq8(d) / torch.where(w1 != 0, w1, torch.ones_like(w1)), torch.zeros_like(d))
     hc.input_mix_weight_up.weight.data = _fq8(hc.input_mix_weight_up.weight.float(), 64, torch.float16)
 
 
