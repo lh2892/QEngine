@@ -79,6 +79,27 @@ def _fq8(w, g=128, sdt=None):
     return (q * sc).reshape(N, K)
 
 
+def _rtn(w, bits, sdt=None):
+    """symmetric RTN at `bits`, group 128, scale = absmax / qmax x c with c from the converter's clip grid (min squared
+    error per group), levels [-2^(b-1), 2^(b-1) - 1]: bits 4 = convert_flash_next.rtn_int4 (fp16 scales)"""
+    import torch
+    sdt = sdt or torch.float16
+    N, K = w.shape
+    g = w.float().reshape(N, K // 128, 128)
+    qmax, qmin = 2 ** (bits - 1) - 1, -(2 ** (bits - 1))
+    amax = g.abs().amax(-1, keepdim=True).clamp_min(1e-12)
+    best_e = best_s = None
+    for c in (1.0, 0.95, 0.9, 0.85, 0.8, 0.75):
+        sc = (amax / qmax * c).to(sdt).float().clamp_min(1e-30)
+        err = ((torch.clamp(torch.round(g / sc), qmin, qmax) * sc - g) ** 2).sum(-1, keepdim=True)
+        if best_e is None:
+            best_e, best_s = err, sc
+        else:
+            m = err < best_e
+            best_e, best_s = torch.where(m, err, best_e), torch.where(m, sc, best_s)
+    return (torch.clamp(torch.round(g / best_s), qmin, qmax) * best_s).reshape(N, K)
+
+
 def _quant_hc(hc, inject):
     """hyper-connection read as the engine builds it (flash.cu hc_from, fused): D' = bf16(D (1 + w_norm)) INT8 g128,
     applied here as D' / (1 + w) after the norm's own (1 + w); up INT8 g64 with fp16 scales"""
@@ -91,22 +112,31 @@ def _quant_hc(hc, inject):
     hc.input_mix_weight_up.weight.data = _fq8(hc.input_mix_weight_up.weight.float(), 64, torch.float16)
 
 
-def _quant_layer(m, i, qk):
-    """one decoder layer (fp32, loaded from the BF16 source) -> the engine's values"""
+def _quant_layer(m, i, qk, eb="ckpt", sb="ckpt"):
+    """one decoder layer (fp32, loaded from the BF16 source) -> the engine's values. eb / sb: routed / shared experts
+    "ckpt" (the converted checkpoint's INT4), "16" (BF16 kept), or a bit width (RTN g128 from BF16, _rtn)"""
     import torch
     pre = f"model.language_model.layers.{i}."
     ex = m.mlp.experts
     for nm in ("gate_up_proj", "down_proj"):
-        pk, sc = qk.get(pre + f"mlp.experts.{nm}.weight_packed"), qk.get(pre + f"mlp.experts.{nm}.weight_scale")
         w = getattr(ex, nm)
-        for e in range(w.shape[0]):
-            w.data[e] = _deq4(pk[e], sc[e])
+        if eb == "ckpt":
+            pk, sc = qk.get(pre + f"mlp.experts.{nm}.weight_packed"), qk.get(pre + f"mlp.experts.{nm}.weight_scale")
+            for e in range(w.shape[0]):
+                w.data[e] = _deq4(pk[e], sc[e])
+        elif eb != "16":
+            for e in range(w.shape[0]):
+                w.data[e] = _rtn(w.data[e], int(eb))
     sh = m.mlp.shared_expert
-    gu = _deq4(qk.get(pre + "mlp.shared_expert.gate_up_proj.weight_packed"), qk.get(pre + "mlp.shared_expert.gate_up_proj.weight_scale"))
-    n = sh.gate_proj.weight.shape[0]
-    sh.gate_proj.weight.data, sh.up_proj.weight.data = gu[:n].clone(), gu[n:].clone()
-    sh.down_proj.weight.data = _deq4(qk.get(pre + "mlp.shared_expert.down_proj.weight_packed"),
-                                     qk.get(pre + "mlp.shared_expert.down_proj.weight_scale"))
+    if sb == "ckpt":
+        gu = _deq4(qk.get(pre + "mlp.shared_expert.gate_up_proj.weight_packed"), qk.get(pre + "mlp.shared_expert.gate_up_proj.weight_scale"))
+        n = sh.gate_proj.weight.shape[0]
+        sh.gate_proj.weight.data, sh.up_proj.weight.data = gu[:n].clone(), gu[n:].clone()
+        sh.down_proj.weight.data = _deq4(qk.get(pre + "mlp.shared_expert.down_proj.weight_packed"),
+                                         qk.get(pre + "mlp.shared_expert.down_proj.weight_scale"))
+    elif sb != "16":
+        for lin in (sh.gate_proj, sh.up_proj, sh.down_proj):
+            lin.weight.data = _rtn(lin.weight.data, int(sb))
     if getattr(m, "ple", None) is not None:
         for nm in ("key_proj", "value_proj"):
             getattr(m.ple, nm).weight.data = _deq4(qk.get(pre + f"ple.{nm}.weight_packed"), qk.get(pre + f"ple.{nm}.weight_scale"))
@@ -181,7 +211,10 @@ def run_ref(a):
     import torch
     from transformers import AutoConfig, AutoModelForImageTextToText
     torch.set_num_threads(a.threads)
-    ids = [int(x) for x in a.ids.split(",") if x][:17]
+    ids = [int(x) for x in a.ids.split(",") if x]
+    if not (a.all_logits or a.kl_ref):
+        ids = ids[:17]  # (FLASH_DUMP holds the first prefill chunk)
+    keep_resid = len(ids) <= 17
     cfg = AutoConfig.from_pretrained(a.model)
     t = cfg.text_config
     t0 = time.time()
@@ -229,7 +262,7 @@ def run_ref(a):
         def f(m, _inp):
             _load(m, f"model.language_model.layers.{i}.", ck, skip=("ngram_embedding",), fp32=fp32)
             if fp32:
-                _quant_layer(m, i, qk)
+                _quant_layer(m, i, qk, a.experts, a.shared)
             left = [n for n, p in list(m.named_parameters()) + list(m.named_buffers()) if p.device.type == "meta"]
             assert not left, f"layer {i}: not in the checkpoint: {left[:6]}"
         return f
@@ -237,7 +270,7 @@ def run_ref(a):
     def hook(i):
         def f(m, _inp, out):
             h = out[0] if isinstance(out, tuple) else out
-            if res[i] is None:  # the prompt forward (greedy steps after it: not recorded)
+            if res[i] is None and keep_resid:  # the prompt forward (greedy steps after it: not recorded)
                 res[i] = h[0].float().cpu().numpy()  # [tokens][4 x hidden]
             m.to("meta")
         return f
@@ -264,9 +297,27 @@ def run_ref(a):
     for h in hs:
         h.remove()
     os.makedirs(a.out, exist_ok=True)
-    r = np.stack(res).astype(np.float32)
-    assert r.shape == (t.num_hidden_layers, len(ids), 4 * t.hidden_size), r.shape
-    r.tofile(os.path.join(a.out, "resid.f32"))
+    if keep_resid:
+        r = np.stack(res).astype(np.float32)
+        assert r.shape == (t.num_hidden_layers, len(ids), 4 * t.hidden_size), r.shape
+        r.tofile(os.path.join(a.out, "resid.f32"))
+    if a.all_logits:  # every position, for --kl-ref of other runs
+        out.logits[0].float().cpu().numpy().astype(np.float32).tofile(os.path.join(a.out, "logits_all.f32"))
+    if a.kl_ref:  # per-position KL(ref || this) and top-1 agreement against a run written with --all-logits
+        lr = np.memmap(os.path.join(a.kl_ref, "logits_all.f32"), np.float32, "r").reshape(len(ids), -1)
+        le = out.logits[0].float()
+        kls, agree = [], []
+        for p in range(len(ids)):
+            lp = torch.log_softmax(torch.from_numpy(np.asarray(lr[p])).double(), -1)
+            lq = torch.log_softmax(le[p].double(), -1)
+            kls.append(float((lp.exp() * (lp - lq)).sum()))
+            agree.append(int(lp.argmax()) == int(lq.argmax()))
+        kls = np.array(kls)
+        res_kl = {"positions": len(ids), "mean_kl": float(kls.mean()), "median_kl": float(np.median(kls)),
+                  "p90_kl": float(np.percentile(kls, 90)), "max_kl": float(kls.max()), "top1": float(np.mean(agree)),
+                  "experts": a.experts, "shared": a.shared, "quant": bool(a.quant)}
+        json.dump({**res_kl, "per_position": kls.tolist()}, open(os.path.join(a.out, "kl.json"), "w"))
+        print("KL", json.dumps(res_kl))
     np.stack(route).tofile(os.path.join(a.out, "route.i32"))  # [layers][rows][k] int32 (flash_run FLASH_RDUMP order)
     lg = out.logits[0, -1].float().cpu().numpy().astype(np.float32)
     lg.tofile(os.path.join(a.out, "logits.f32"))
@@ -316,6 +367,10 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="refs/flash")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--quant", default="", help="converted QEngine checkpoint: the reference with the engine's weight values (fp32)")
+    ap.add_argument("--experts", default="ckpt", help="--quant: routed experts ckpt (the checkpoint's INT4) / 16 (BF16) / 4 / 6 / 8 (RTN g128)")
+    ap.add_argument("--shared", default="ckpt", help="--quant: shared expert ckpt / 16 / 4 / 6 / 8")
+    ap.add_argument("--all-logits", action="store_true", help="write logits_all.f32 (every position; the whole prompt is used)")
+    ap.add_argument("--kl-ref", default="", help="a run written with --all-logits: per-position KL and top-1 against it (kl.json)")
     ap.add_argument("--gen", type=int, default=1, help="greedy tokens of the reference (each a full forward)")
     ap.add_argument("--gen-ids", default="", help="compare: the engine's generated ids (comma list)")
     ap.add_argument("--compare", default="", help="a reference dir written by this tool")
