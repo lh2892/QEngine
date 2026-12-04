@@ -246,7 +246,10 @@ def rtn_bits(w, bits, scale_dtype, search=True):
     wf = w.float()
     rel = (((qv * best_s).reshape(N, K) - wf).norm() / wf.norm().clamp_min(1e-12)).item()
     u = (qv - qmin).to(torch.int32).reshape(N, K)
-    return pack_rows(u & 15), pack_rows(u >> 4), best_s.reshape(N, K // 128).to(scale_dtype), {"rel_err": rel}
+    s0 = (amax / qmax).to(scale_dtype).float()  # plain absmax RTN for comparison (as rtn_int4 reports it)
+    d0 = (torch.clamp(torch.round(g / s0), qmin, qmax) * s0).reshape(N, K)
+    rel0 = ((d0 - wf).norm() / wf.norm().clamp_min(1e-12)).item()
+    return pack_rows(u & 15), pack_rows(u >> 4), best_s.reshape(N, K // 128).to(scale_dtype), {"rel_err": rel, "rel_err_absmax": rel0}
 
 
 # ---------------------------------------------------------------- per-unit conversion
