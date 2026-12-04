@@ -747,11 +747,14 @@ def main():
         shutil.copy(os.path.join(a.src, "tokenizer.json"), os.path.join(a.dst, "tokenizer.autoround.json"))
         shutil.copy(off, os.path.join(a.dst, "tokenizer.json"))
     if a.token_rank:  # MTP draft vocabulary (the engine reads DST/token_rank.bin; tools/draft_vocab.py builds one)
+        # (no torch here: a torch op in this process before the worker pool forks deadlocked the workers)
+        import array
+        tr = array.array("i")
         raw = open(a.token_rank, "rb").read()
-        tr = torch.frombuffer(bytearray(raw[:len(raw) // 4 * 4]), dtype=torch.int32)
+        tr.frombytes(raw[:len(raw) // 4 * 4])
         vocab = json.load(open(os.path.join(a.src, "config.json")))
         vocab = (vocab.get("text_config") or vocab).get("vocab_size")
-        if not len(tr) or int(tr.min()) < 0 or (vocab and int(tr.max()) >= vocab):
+        if not len(tr) or min(tr) < 0 or (vocab and max(tr) >= vocab):
             raise SystemExit(f"--token-rank {a.token_rank}: {len(tr)} ids, vocab {vocab}: empty or out of range")
         shutil.copy(a.token_rank, os.path.join(a.dst, "token_rank.bin"))
     cfg = qengine_config(json.load(open(os.path.join(a.src, "config.json"))), a, keep16, int8)
