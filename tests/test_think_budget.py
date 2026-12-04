@@ -524,9 +524,11 @@ def main():
     assert not any(k[0] == "C" for k in klines()[nk:]), klines()[nk:]
     print("  ignore_eos max_tokens 300: no answer tail, 300 reasoning tokens")
 
-    # 20-27. default budget per reasoning effort (issue #4) on the served template
-    assert gen.effort_rules is think_budget.QWEN_RULES, gen.effort_rules.describe()
-    gen.budget_map = think_budget.BudgetMap.parse("low:40,medium:50,xhigh:60")
+    # 20-27. default budget per reasoning effort (issue #4) on the served template (Qwen4: low / high / xhigh, default
+    # high, medium = high)
+    Q4 = _is_qwen4(MODEL)
+    assert gen.effort_rules is (think_budget.QWEN4_RULES if Q4 else think_budget.QWEN_RULES), gen.effort_rules.describe()
+    gen.budget_map = think_budget.BudgetMap.parse("low:40,high:50,xhigh:60" if Q4 else "low:40,medium:50,xhigh:60")
     st0 = gen.think_snapshot()["budget_from"]
 
     def eff_run(path, body, want):
@@ -551,15 +553,18 @@ def main():
             assert f"/{b} ({src})" in line, line
         return rt, line
 
+    hi = (50, "effort:high") if Q4 else (60, "effort:xhigh")  # effort high, and no effort (the template's default)
     cases = [("chat", {"reasoning_effort": "low"}, (40, "effort:low")),
-             ("chat", {"reasoning_effort": "high"}, (60, "effort:xhigh")),
+             ("chat", {"reasoning_effort": "high"}, hi),
              ("chat", {"chat_template_kwargs": {"reasoning_effort": "minimal"}}, (40, "effort:low")),
-             ("chat", {}, (60, "effort:xhigh")),                                       # template default xhigh
+             ("chat", {}, hi),                                                         # template default
              ("messages", {"output_config": {"effort": "low"}}, (40, "effort:low")),
              ("chat", {"reasoning_effort": "low", "thinking_budget": 30}, (30, "request")),
              ("chat", {"reasoning_effort": "max"}, (60, "effort:xhigh")),              # client alias max = xhigh
              ("messages", {"output_config": {"effort": "max"}}, (60, "effort:xhigh")),
              ("chat", {"reasoning_effort": "low", "thinking_budget": -1}, (None, "off"))]
+    if Q4:
+        cases.append(("chat", {"reasoning_effort": "medium"}, (50, "effort:high")))  # no medium level: high
     for path, body, want in cases:
         rt, line = eff_run(path, body, want)
         print(f"  effort map {path} {body}: {rt} reasoning tokens, log '{line.split(' | ')[-1]}'")
@@ -569,7 +574,7 @@ def main():
                                              "chat_template_kwargs": {"enable_thinking": False}}).json()
     assert not any(k[0] == "C" for k in klines()[nk:]), klines()[nk:]
     p = [l for l in open(log) if l.startswith("P ")][-1].split()
-    assert tok.decode([int(x) for x in p[3:]], skip_special_tokens=False).endswith("<think>\n\n</think>\n\n")
+    assert tok.decode([int(x) for x in p[3:]], skip_special_tokens=False).endswith(app.QWEN4_EMPTY_THINK if Q4 else "<think>\n\n</think>\n\n")
     # 26a. effort none (club-3090 #1966): thinking off as above, the same prompt, no budget from the map
     for body in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"reasoning_effort": "None"}}):
         nk = len(klines())
