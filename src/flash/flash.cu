@@ -2312,7 +2312,7 @@ void Worker::alloc_state() {
     // [qfn-mtp-conf] defaults from the c=1 server-path sweep (wide 30-prompt set and an agent / code-edit set, graphs
     // warm): kmin 3 / tau 0.60 / kmax 5 wide 351.8 -> 368.6 tok/s, agent 478.3 -> 485.4; kmax 6-7 lose on the agent
     // set (wide verify rows and chain passes cost more at 4K depth). FLASH_MTP_CONF=0: fixed k as before
-    conf_on_ = env_int("FLASH_MTP_CONF", 1) && !p_.pp();
+    conf_on_ = env_int("FLASH_MTP_CONF", kModel.mtp_conf ? 1 : 0) && !p_.pp();  // (default per model: model_profile.h)
     // (qfn_confk review L2) the chain's keep / stop branch is taken by every rank from the same gathered words, but its
     // p(top-1) comes from __expf in each rank's own SASS: ranks of different compute capability (a multi-arch build on a
     // mixed rig) could round a p at tau differently, and a rank that skips a chain pass hangs its peers in the pass's

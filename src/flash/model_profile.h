@@ -28,12 +28,16 @@ struct ModelProfile {
     int ngram_rows;          // rows of one n-gram table shard (ple_embedding.ngram_embedding.shard_i)
     int native_ctx;          // trained context (max_position_embeddings): YaRN only above it
     bool tp3;                // the head counts split over 3 tensor-parallel ranks
+    // FLASH_MTP_CONF default: the confidence-sized draft chain (kmin 3 .. kmax 5). Qwen4-35B: off (fixed k): its draft
+    // passes are short, so the chain's conditional-node idle (~85 us per optional pass) outweighs the extra drafts
+    // (server, 6-bit + draft vocabulary: fixed k=3 299 / 356 tok/s narrative / code vs chain 284 / 341)
+    bool mtp_conf;
 };
 
 #if QE_FLASH_MODEL == 0
-constexpr ModelProfile kModel{"Qwen3.8-Flash-Next", "qwen4_exp", "", 2560, 48, 512, 10, 640, 24, 48, 320, 2500012, 262144, true};
+constexpr ModelProfile kModel{"Qwen3.8-Flash-Next", "qwen4_exp", "", 2560, 48, 512, 10, 640, 24, 48, 320, 2500012, 262144, true, true};
 #elif QE_FLASH_MODEL == 1
-constexpr ModelProfile kModel{"Qwen4-35B-A3B", "qwen4_moe", "35", 2048, 40, 256, 8, 512, 16, 32, 256, 1250028, 1048576, false};
+constexpr ModelProfile kModel{"Qwen4-35B-A3B", "qwen4_moe", "35", 2048, 40, 256, 8, 512, 16, 32, 256, 1250028, 1048576, false, false};
 #else
 #error "QE_FLASH_MODEL: 0 (Qwen3.8-Flash-Next) or 1 (Qwen4-35B-A3B)"
 #endif

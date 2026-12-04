@@ -5173,6 +5173,19 @@ def parse_args(argv=None):
                 os.environ.pop("QE_LSA", None)
             else:
                 os.environ["QE_LSA"] = args.lsa
+    if args.profile.is_flash and args.mtp_k is not None:
+        # the Flash engines cap the draft count at FLASH_MTP_K (default 3) and their start-up decode calibration starts
+        # its sequences at that cap; the device lookup state keeps the first k it sees, so a cap above the served k
+        # ended the process at the first request ("MTP k changed (4 -> 3)"): the cap follows --mtp-k
+        cap = env_str("FLASH_MTP_K")
+        try:
+            capv = int(cap) if cap is not None else None
+        except ValueError:
+            capv = None
+        if capv is None or capv > args.mtp_k:
+            if capv is not None:
+                print(f"[settings] FLASH_MTP_K={cap} is above --mtp-k {args.mtp_k}: the engine runs with {args.mtp_k}", flush=True)
+            os.environ["FLASH_MTP_K"] = str(args.mtp_k)
     if args.mtp_file:
         os.environ["QE_MTP_FILE"] = args.mtp_file
     elif env_str("QE_MTP_FILE") is None and os.path.exists(ft):

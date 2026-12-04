@@ -123,7 +123,10 @@ FAMILIES = {
 # cleanups), these keys differ. TP on 2 or 4 cards: equal expert-group split.
 # own_template: the model's chat_template.jinja (Qwen4 format: effort / tools in a system turn of their own, <think>
 # without newlines, reasoning kept in the history), rendered through app.qwen4_template_kwargs
-QWEN4_35B = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash35.so", split="", own_template=True)
+# mtp_k 2: fixed draft chain (the engine's 35B profile has the confidence chain off); 2 x 3090, 6-bit experts + draft
+# vocabulary, club-3090 bench narrative / code tok/s: k=1 310 / 330, k=2 322 / 371 (repeat 319 / 369), k=3 299 / 356
+# (repeat 293 / 346), k=4 264 / 322
+QWEN4_35B = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash35.so", split="", own_template=True, mtp_k=2)
 
 
 class Profile:
