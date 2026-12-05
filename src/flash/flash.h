@@ -16,6 +16,7 @@
 #include <chrono>
 #include <algorithm>
 #include <functional>
+#include <type_traits>
 #include <cstdio>
 #include <cstdint>
 #include <cstddef>
@@ -87,6 +88,14 @@ constexpr int H = 2560, HC = 4, RW = HC * H, LAYERS = 48, NE = 512, TOPK = 10, I
 constexpr int VOCAB = 248320, NQ = 24, NKV = 2, HD = 256, ROT = 64;
 constexpr int LNK = 16, LNV = 48, DK = 128, DV = 128;
 #endif
+// routed expert weights (the shared expert too): 4 (INT4 g128) or 6 (6-bit g128, Qwen4-35B only: QE_EXPERT_BITS=6,
+// libqflash_q35_w6 / flash_run_q35_w6, a checkpoint converted with tools/convert_flash_next.py --expert-bits 6). Every
+// MoE kernel the engine launches reads them; 8 is the format's INT8 variant (not built: no gain over 6 measured)
+#ifndef QE_EXPERT_BITS
+#define QE_EXPERT_BITS 4
+#endif
+constexpr int kExpertBits = QE_EXPERT_BITS;
+static_assert(kExpertBits == 4 || kExpertBits == 6 || kExpertBits == 8, "QE_EXPERT_BITS: 4, 6 or 8");
 constexpr int RROWS = (NE + 1 + 15) / 16 * 16;  // router logit rows: NE experts + shared_expert_gate, padded to 16 (QFN 528)
 constexpr int KV_LAYERS = LAYERS / 4 + 1;       // full-attention (QSA) layers + the MTP layer (QFN 13)
 // row stride (floats) of the DeltaNet a / b projection rows [b: vl][a: vl][pad]: the GEMV writes its whole padded output
@@ -287,7 +296,20 @@ static_assert(NE % 32 == 0 && (NWE * TOPK) % 32 == 0, "router: whole warps of ex
 static_assert(NE >= MAXM * TOPK, "k_jobs: thread e < m x TOPK reads one (row, k) selection");
 constexpr size_t GG_Q = (size_t)2 * GRP * H / 2, GG_S = (size_t)2 * GRP * (H / 128) * 2;
 constexpr size_t GD_Q = (size_t)H * GRP / 2, GD_S = (size_t)H * (GRP / 128) * 2;
-constexpr size_t GRP_BYTES = GG_Q + GG_S + GD_Q + GD_S;
+// 6-bit experts (kExpertBits 6): u = q + 32 in [0, 63], the low nibbles in the INT4 planes above (same fragment order),
+// the high 2 bits in planes of their own after them, one uint2 per uint4 of nibbles (k_hi_compact): of the uint4's word
+// d, value j (nibble j) at bit 8 (d % 2) + 2 j and value j + 4 at bit 16 + 8 (d % 2) + 2 j of uint2 component d / 2
+// 8-bit experts (kExpertBits 8): u = q + 128 in [0, 255], the high nibbles as a second plane of the nibbles' layout
+// (one uint4 per uint4: repack_w4's output as is)
+constexpr size_t GG_H = kExpertBits == 6 ? GG_Q / 2 : kExpertBits == 8 ? GG_Q : 0;
+constexpr size_t GD_H = kExpertBits == 6 ? GD_Q / 2 : kExpertBits == 8 ? GD_Q : 0;
+// a lane's high bits of one uint4 of nibbles: uint2 (6-bit, 2 bits per value) or uint4 (8-bit, a nibble per value)
+using HiVec = std::conditional<kExpertBits == 8, uint4, uint2>::type;
+// component i of a lane's high bits (both types compile in every build: if constexpr outside a template still checks
+// the branch not taken)
+__host__ __device__ __forceinline__ uint32_t hi_comp(const uint2& h, int i) { return i == 0 ? h.x : h.y; }
+__host__ __device__ __forceinline__ uint32_t hi_comp(const uint4& h, int i) { return i == 0 ? h.x : i == 1 ? h.y : i == 2 ? h.z : h.w; }
+constexpr size_t GRP_BYTES = GG_Q + GG_S + GD_Q + GD_S + GG_H + GD_H;
 constexpr int MAXJOB = 896;              // job lists: at least this (3 cards: >= the groups of any card, 2565 x 0.34 + margin);
                                          // a card with more local groups (2 cards: ~1283) sizes them by plan_groups
 constexpr int PF_SHJ = 64;               // prefill: rows per shared-expert job (the shared expert sees every row)
@@ -295,7 +317,13 @@ constexpr int MAXJOB_PF = 3072;  // prefill jobs: (expert, 64-row chunk, local g
 struct MoeJob {            // device descriptor of one local expert group
     const uint4* gq; const __half* gs;
     const uint4* dq; const __half* ds;
+    const HiVec* gh; const HiVec* dh;  // 6- / 8-bit experts: the high-bit planes, else unused
 };
+// the high-bit plane pointers of a group at b (every job builder, after gq / gs / dq / ds)
+__host__ __device__ inline void moejob_hi(MoeJob& jb, const char* b) {
+    jb.gh = reinterpret_cast<const HiVec*>(b + GG_Q + GG_S + GD_Q + GD_S);
+    jb.dh = reinterpret_cast<const HiVec*>(b + GG_Q + GG_S + GD_Q + GD_S + GG_H);
+}
 // Dynamic expert cache (cold groups, see Worker::ec_*): the kernels resolve a cold local group ci (gmap index >= ndev)
 // through a device pointer table, entry = device slot address, or host-mapped address | 1 (served zero-copy over
 // PCIe); every read sets touch[ci] (host-mapped bytes: the host sees which cold groups each launch used).

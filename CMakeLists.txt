@@ -127,6 +127,19 @@ foreach(t flash_run_q35 qflash_q35)
   target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
   add_dependencies(${t} qe_build_id)
 endforeach()
+# Qwen4-35B-A3B with 6-bit routed experts (QE_EXPERT_BITS=6): a checkpoint converted with
+# tools/convert_flash_next.py --expert-bits 6 (config.json qengine_expert_bits 6). QE_Q35_W6=OFF skips it.
+option(QE_Q35_W6 "build the Qwen4-35B-A3B 6-bit expert engine (libqflash_q35_w6, flash_run_q35_w6)" ON)
+if(QE_Q35_W6)
+  add_executable(flash_run_q35_w6 src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+  add_library(qflash_q35_w6 SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+  foreach(t flash_run_q35_w6 qflash_q35_w6)
+    target_compile_definitions(${t} PRIVATE QE_Q35=1 QE_EXPERT_BITS=6)
+    target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+    target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
+    add_dependencies(${t} qe_build_id)
+  endforeach()
+endif()
 
 # CPU unit tests of the comm rules and the exchange flag protocol (no GPU): ctest
 enable_testing()
