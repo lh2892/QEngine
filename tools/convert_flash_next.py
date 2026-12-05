@@ -65,6 +65,7 @@ FAM = families.flash_family(_src_arg()) if __name__ == "__main__" else families.
 P = FAM.P
 NE, H, I = FAM.NE, FAM.H, FAM.I
 GPTQ_DENSE = FAM.GPTQ_DENSE
+NL, NG_ROWS = FAM.LAYERS, FAM.NGRAM_ROWS
 
 # QSA q/k/v/o stay BF16 (engine: INT8 at load): RTN INT4 of them lengthened reasoning ~2.9x in a community
 # W4A16 (community report); MTP stays BF16 (fp8 MTP halved acceptance, HF #47)
@@ -243,6 +244,36 @@ def rtn_int4(w, scale_dtype, search=True):
     return pack_rows(u), best_s.reshape(N, K // 128).to(scale_dtype), {"rel_err": rel, "rel_err_absmax": rel0}
 
 
+def rtn_bits(w, bits, scale_dtype, search=True):
+    """symmetric RTN at `bits` (4 or 6), group 128, clip search as rtn_int4; u = q + 2^(bits-1) -> (packed low
+    nibbles int32 [N, K/8], packed high bits (u >> 4, one nibble each; None for 4 bits), scale [N, K/128], stats).
+    bits 4 gives exactly rtn_int4's tensors."""
+    if bits == 4:
+        q, s, st = rtn_int4(w, scale_dtype, search)
+        return q, None, s, st
+    N, K = w.shape
+    qmax, qmin = 2 ** (bits - 1) - 1, -(2 ** (bits - 1))
+    g = w.float().reshape(N, K // 128, 128)
+    amax = g.abs().amax(-1, keepdim=True).clamp_min(1e-12)
+    best_err, best_s = None, None
+    for c in ([1.0, 0.95, 0.9, 0.85, 0.8, 0.75] if search else [1.0]):
+        s = (amax / qmax * c).to(scale_dtype).float().clamp_min(1e-30)
+        err = ((torch.clamp(torch.round(g / s), qmin, qmax) * s - g) ** 2).sum(-1, keepdim=True)
+        if best_err is None:
+            best_err, best_s = err, s
+        else:
+            m = err < best_err
+            best_err, best_s = torch.where(m, err, best_err), torch.where(m, s, best_s)
+    qv = torch.clamp(torch.round(g / best_s), qmin, qmax)
+    wf = w.float()
+    rel = (((qv * best_s).reshape(N, K) - wf).norm() / wf.norm().clamp_min(1e-12)).item()
+    u = (qv - qmin).to(torch.int32).reshape(N, K)
+    s0 = (amax / qmax).to(scale_dtype).float()  # plain absmax RTN for comparison (as rtn_int4 reports it)
+    d0 = (torch.clamp(torch.round(g / s0), qmin, qmax) * s0).reshape(N, K)
+    rel0 = ((d0 - wf).norm() / wf.norm().clamp_min(1e-12)).item()
+    return pack_rows(u & 15), pack_rows(u >> 4), best_s.reshape(N, K // 128).to(scale_dtype), {"rel_err": rel, "rel_err_absmax": rel0}
+
+
 # ---------------------------------------------------------------- per-unit conversion
 QE_W8Q = os.environ.get("QE_W8Q", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "qe_w8q"))
 
@@ -273,7 +304,7 @@ def load_gptq(d, fn):
 
 
 def conv_layer(args):
-    L, src_dir, dst_dir, nverify, dense_dir, exp_dir, keep16, int8 = args
+    L, src_dir, dst_dir, nverify, dense_dir, exp_dir, keep16, int8, shared16, bits = args
     t0 = time.time()
     torch.set_num_threads(int(os.environ.get("QE_CONV_THREADS", "6")))
     S = Src(src_dir)
@@ -298,12 +329,38 @@ def conv_layer(args):
         # the directory; names are unique), not copied into the layer file
         os.symlink(os.path.relpath(os.path.join(exp_dir, f"experts_L{L:02d}.safetensors"), dst_dir), ln)
         stats["experts"] = "linked " + os.path.basename(os.path.normpath(exp_dir))
-    # routed experts: lossless repack (unless calibrated GPTQ experts are given)
+    # routed experts: lossless repack of an AutoRound source, RTN INT4 of a BF16 source with fused experts
+    # (gate_up_proj [NE, 2I, H] / down_proj [NE, H, I], e.g. Qwen/Qwen4-35B-A3B), unless calibrated GPTQ experts are given
     gu_q = torch.empty(NE, 2 * I, H // 8, dtype=torch.int32)
     gu_s = torch.empty(NE, 2 * I, H // 128, dtype=torch.float16)
     dn_q = torch.empty(NE, H, I // 8, dtype=torch.int32)
     dn_s = torch.empty(NE, H, I // 128, dtype=torch.float16)
-    for e in range(NE if not expg else 0):  # (linked expert files: nothing to repack; a BF16 source has no .qweight)
+    fused_x = pre + "mlp.experts.gate_up_proj" in S.where
+    if fused_x and not expg:
+        gu, dn = S.get(pre + "mlp.experts.gate_up_proj"), S.get(pre + "mlp.experts.down_proj")
+        assert tuple(gu.shape) == (NE, 2 * I, H) and tuple(dn.shape) == (NE, H, I), \
+            ("fused experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
+        errs = {"gate_proj": [], "up_proj": [], "down_proj": []}
+        gu_h = torch.empty_like(gu_q) if bits > 4 else None  # 6-bit: the high bits (weight_hi)
+        dn_h = torch.empty_like(dn_q) if bits > 4 else None
+        for e in range(NE):
+            for nm, w, qd, sd, hd, r0 in (("gate_proj", gu[e, :I], gu_q, gu_s, gu_h, 0), ("up_proj", gu[e, I:], gu_q, gu_s, gu_h, I),
+                                          ("down_proj", dn[e], dn_q, dn_s, dn_h, 0)):
+                q, qh, sc, st = rtn_bits(w, bits, torch.float16)
+                qd[e, r0:r0 + q.shape[0]] = q
+                sd[e, r0:r0 + q.shape[0]] = sc
+                if qh is not None:
+                    hd[e, r0:r0 + q.shape[0]] = qh
+                errs[nm].append(st["rel_err"])
+        for nm, v in errs.items():
+            v = torch.tensor(v)
+            stats[f"experts.{nm}"] = {"rel_err_mean": v.mean().item(), "rel_err_max": v.max().item()}
+        stats["experts"] = f"rtn {bits}-bit g128 (bf16 fused source)"
+        if bits > 4:
+            out[pre + "mlp.experts.gate_up_proj.weight_hi"] = gu_h
+            out[pre + "mlp.experts.down_proj.weight_hi"] = dn_h
+        del gu, dn
+    for e in range(NE if not (expg or fused_x) else 0):  # (linked expert files: nothing to repack; a BF16 source has no .qweight)
         b = f"{pre}mlp.experts.{e}."
         for nm, (qd, sd, r0) in (("gate_proj", (gu_q, gu_s, 0)), ("up_proj", (gu_q, gu_s, I)), ("down_proj", (dn_q, dn_s, 0))):
             # the layer's GPTQ v1 reader (Flash-Next adapter): 4-bit sym g128, g_idx k // 128; refuses by name a 16-bit
@@ -325,7 +382,7 @@ def conv_layer(args):
     # bit-exactness check on sample experts (dequantized repack == dequantized original, fp32 exact)
     g = torch.Generator().manual_seed(L)
     ver = []
-    for e in (torch.randperm(NE, generator=g)[:nverify].tolist() if not expg else []):
+    for e in (torch.randperm(NE, generator=g)[:nverify].tolist() if not (expg or fused_x) else []):
         b = f"{pre}mlp.experts.{e}."
         for nm, qd, sd, r0 in (("gate_proj", gu_q, gu_s, 0), ("up_proj", gu_q, gu_s, I), ("down_proj", dn_q, dn_s, 0)):
             ref = dequant_gptq(S, b + nm)
@@ -333,18 +390,28 @@ def conv_layer(args):
             mine = dequant_ours(qd[e, r0:r0 + n], sd[e, r0:r0 + n])
             ver.append(bool(torch.equal(ref, mine)))
     stats["experts_verified"] = len(ver) if not expg else 0
-    stats["experts_bitexact"] = all(ver) if not expg else None  # the AutoRound repack is not used with linked experts
-    # shared expert: RTN (or calibrated GPTQ), fp16 scales (runs in the expert kernel); gate_up stacked like the experts
+    stats["experts_bitexact"] = all(ver) if not expg and not fused_x else None  # the AutoRound repack is not used with linked experts
+    # shared expert: RTN (or calibrated GPTQ), fp16 scales (runs in the expert kernel); gate_up stacked like the experts.
+    # --shared-bf16: kept BF16 (the engine runs it as INT8 g128 on its dense row kernels, Layer::sh_n)
     sh = {}
     for nm in ("gate_proj", "up_proj", "down_proj"):
         w = S.get(f"{pre}mlp.shared_expert.{nm}.weight")
-        q, s, st = rtn_int4(w, torch.float16)
-        sh[nm] = (q, s)
+        if shared16:
+            out[f"{pre}mlp.shared_expert.{nm}.weight"] = w.contiguous()
+            continue
+        q, qh, s, st = rtn_bits(w, bits, torch.float16)
+        sh[nm] = (q, s, qh)
         stats[f"shared_expert.{nm}"] = st
-    out[pre + "mlp.shared_expert.gate_up_proj.weight_packed"] = torch.cat([sh["gate_proj"][0], sh["up_proj"][0]])
-    out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
-    out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
-    out[pre + "mlp.shared_expert.down_proj.weight_scale"] = sh["down_proj"][1]
+    if shared16:
+        stats["shared_expert"] = "bf16 (INT8 at load)"
+    else:
+        out[pre + "mlp.shared_expert.gate_up_proj.weight_packed"] = torch.cat([sh["gate_proj"][0], sh["up_proj"][0]])
+        out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
+        out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
+        out[pre + "mlp.shared_expert.down_proj.weight_scale"] = sh["down_proj"][1]
+        if bits > 4:
+            out[pre + "mlp.shared_expert.gate_up_proj.weight_hi"] = torch.cat([sh["gate_proj"][2], sh["up_proj"][2]])
+            out[pre + "mlp.shared_expert.down_proj.weight_hi"] = sh["down_proj"][2]
     for k, v in dense.items():  # calibrated GDN / shared expert / PLE replace the RTN tensors of the same names
         base = k[len(pre):].rsplit(".", 1)[0]
         if k in out:  # shared expert: same shape / dtype as the RTN tensors
@@ -447,7 +514,7 @@ def conv_mtp_bf16(args):
 
 
 def conv_mtp(args):
-    src_dir, dst_dir = args
+    src_dir, dst_dir, bits = args
     t0 = time.time()
     torch.set_num_threads(16)
     S = Src(src_dir)
@@ -466,12 +533,16 @@ def conv_mtp(args):
             ("fused MTP experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
         part = {"gate_proj": lambda e: gu[e, :I], "up_proj": lambda e: gu[e, I:], "down_proj": lambda e: dn[e]}
         stats["mtp.experts_source"] = "fused gate_up_proj / down_proj"
+    gu_h = torch.empty_like(gu_q) if bits > 4 else None
+    dn_h = torch.empty_like(dn_q) if bits > 4 else None
     for e in range(NE):
         b = f"{pre}mlp.experts.{e}."
-        for nm, qd, sd, r0 in (("gate_proj", gu_q, gu_s, 0), ("up_proj", gu_q, gu_s, I), ("down_proj", dn_q, dn_s, 0)):
-            q, s, st = rtn_int4(part[nm](e) if fused else S.get(b + nm + ".weight"), torch.float16)
+        for nm, qd, sd, hd, r0 in (("gate_proj", gu_q, gu_s, gu_h, 0), ("up_proj", gu_q, gu_s, gu_h, I), ("down_proj", dn_q, dn_s, dn_h, 0)):
+            q, qh, s, st = rtn_bits(part[nm](e) if fused else S.get(b + nm + ".weight"), bits, torch.float16)
             qd[e, r0:r0 + q.shape[0]] = q
             sd[e, r0:r0 + q.shape[0]] = s
+            if qh is not None:
+                hd[e, r0:r0 + q.shape[0]] = qh
             errs[nm].append(st["rel_err"])
             errs0[nm].append(st["rel_err_absmax"])
     for nm in errs:
@@ -482,11 +553,17 @@ def conv_mtp(args):
     out[pre + "mlp.experts.gate_up_proj.weight_scale"] = gu_s
     out[pre + "mlp.experts.down_proj.weight_packed"] = dn_q
     out[pre + "mlp.experts.down_proj.weight_scale"] = dn_s
+    if bits > 4:
+        out[pre + "mlp.experts.gate_up_proj.weight_hi"] = gu_h
+        out[pre + "mlp.experts.down_proj.weight_hi"] = dn_h
     sh = {}
     for nm in ("gate_proj", "up_proj", "down_proj"):
-        q, s, st = rtn_int4(S.get(f"{pre}mlp.shared_expert.{nm}.weight"), torch.float16)
-        sh[nm] = (q, s)
+        q, qh, s, st = rtn_bits(S.get(f"{pre}mlp.shared_expert.{nm}.weight"), bits, torch.float16)
+        sh[nm] = (q, s, qh)
         stats[f"mtp.shared_expert.{nm}"] = st
+    if bits > 4:
+        out[pre + "mlp.shared_expert.gate_up_proj.weight_hi"] = torch.cat([sh["gate_proj"][2], sh["up_proj"][2]])
+        out[pre + "mlp.shared_expert.down_proj.weight_hi"] = sh["down_proj"][2]
     out[pre + "mlp.shared_expert.gate_up_proj.weight_packed"] = torch.cat([sh["gate_proj"][0], sh["up_proj"][0]])
     out[pre + "mlp.shared_expert.gate_up_proj.weight_scale"] = torch.cat([sh["gate_proj"][1], sh["up_proj"][1]])
     out[pre + "mlp.shared_expert.down_proj.weight_packed"] = sh["down_proj"][0]
@@ -525,10 +602,17 @@ def conv_base(args):
 
 
 def qengine_config(cfg, a, keep16, int8):
-    """the source config.json with AutoRound's quantization_config replaced by a description of these files.
-    quant_method "qengine": descriptive only (no loader should claim it; QEngine itself reads the formats from the
-    tensors), every quantised tensor class with its storage, scale dtype and layout"""
-    cfg.pop("quantization_config", None)
+    """the source config.json with its quantization_config (AutoRound's, or none for a BF16 source) replaced by a
+    description of these files. quant_method "qengine": descriptive only (no loader should claim it; QEngine itself
+    reads the formats from the tensors), every quantised tensor class with its storage, scale dtype and layout.
+    Follows the conversion: source (AutoRound repack / RTN of a BF16 source / linked GPTQ), --expert-bits,
+    --shared-bf16 and the model's sizes (experts, n-gram row width)."""
+    src_q = cfg.pop("quantization_config", None)
+    bits = getattr(a, "expert_bits", 4)
+    shared16 = bool(getattr(a, "shared_bf16", False))
+    t = cfg.get("text_config") or cfg
+    ne, hid = t.get("num_experts", NE), t.get("hidden_size", H)
+    ng_w = hid // 16  # n-gram row: hidden / 16 int8 values (Flash-Next 160, Qwen4-35B 128) + an fp16 scale
     old_id = None
     try:
         old_id = json.load(open(os.path.join(a.dst, "config.json"))).get("qengine_checkpoint")
@@ -544,27 +628,39 @@ def qengine_config(cfg, a, keep16, int8):
     gdn = [c for c in ("in_proj_qkv", "in_proj_z", "out_proj")]
     dense4 = [c for c in ("linear_attn." + g for g in gdn) if c.split(".")[-1] not in keep16 + int8]
     ple4 = ["ple.key_proj", "ple.value_proj"]
+    if a.experts_gptq:
+        experts = "linked per-layer files from " + os.path.basename(os.path.normpath(a.experts_gptq))
+    elif src_q:
+        experts = "Intel AutoRound INT4, lossless repack"
+    else:
+        experts = f"RTN {bits}-bit g128 from the BF16 checkpoint (per-group clip search, fp16 scales)"
+    shared = ("BF16 in the files, INT8 g128 at load (trunk); the MTP block's copy at the expert width" if shared16
+              else f"{bits}-bit g128 groups like the routed experts (trunk and MTP block)")
     cfg["qengine_quant"] = {
-        "experts": ("linked per-layer files from " + os.path.basename(os.path.normpath(a.experts_gptq))) if a.experts_gptq
-                   else "Intel AutoRound INT4, lossless repack",
-        ("dense_gptq_int4" if a.dense_gptq else "dense_rtn_int4"): dense4 + ple4 + ["mlp.shared_expert"],
+        "experts": experts,
+        "expert_bits": bits,
+        "shared_expert": shared,
+        ("dense_gptq_int4" if a.dense_gptq else "dense_rtn_int4"): dense4 + ple4,
         "int8_g128": ["linear_attn." + c for c in int8],
         "bf16_in_files_int8_at_load": ["linear_attn." + c for c in keep16] +
                                       ["self_attn.q/k/v/o_proj", "lm_head", "mlp.gate (router)", "hyper_connection mix matrices",
                                        "mtp self_attn / fc (BF16 copies in mtp.safetensors)"],
         "bf16": "embed_tokens, norms, gates, linear_attn in_proj_a/b / conv1d / A_log / dt_bias, indexer, vision",
-        "ngram_table": "ngram_int8.safetensors: per row 160 x int8 then an fp16 scale (x = q * scale)",
+        "ngram_table": f"ngram_int8.safetensors: per row {ng_w} x int8 then an fp16 scale (x = q * scale)",
     }
-    g = lambda bits, sdt: {"num_bits": bits, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128,
-                           "dynamic": False, "scale_dtype": sdt}
+    g = lambda nb, sdt: {"num_bits": nb, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128,
+                         "dynamic": False, "scale_dtype": sdt}
+    # 4-bit: weight_packed int32 [.., N, K/8], u = q + 8, LSB first; 6 / 8-bit: u = q + 2^(bits-1), its low nibbles in
+    # weight_packed and its high bits (u >> 4) as nibbles in weight_hi, both int32 [.., N, K/8]
+    pk = ("int32 [{p}N, K/8] (u = q + 8, LSB first)" if bits == 4 else
+          "u = q + " + str(2 ** (bits - 1)) + ": weight_packed int32 [{p}N, K/8] (low nibbles of u, LSB first) + weight_hi "
+          "int32 [{p}N, K/8] (u >> 4, one nibble each)")
     groups = {
-        "int4_experts": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.experts\\.(gate_up|down)_proj$"],
-                         "weights": g(4, "float16"),
-                         "layout": "512 experts stacked per layer: int32 [512, N, K/8] (u = q + 8, LSB first) + fp16 scales "
-                                   "[512, N, K/128]; gate_up = gate rows then up rows"},
-        "int4_shared_expert": {"targets": ["re:.*\\.mlp\\.shared_expert\\.(gate_up|down)_proj$"], "weights": g(4, "float16"),
-                               "layout": "int32 [N, K/8] + fp16 scales [N, K/128]; gate_up = gate rows then up rows "
-                                         "(trunk and MTP block)"},
+        f"int{bits}_experts": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.experts\\.(gate_up|down)_proj$",
+                                           "re:mtp\\.layers\\.0\\.mlp\\.experts\\.(gate_up|down)_proj$"],
+                               "weights": g(bits, "float16"),
+                               "layout": f"{ne} experts stacked per layer: " + pk.format(p=f"{ne}, ") + " + fp16 scales "
+                                         f"[{ne}, N, K/128]; gate_up = gate rows then up rows (MTP block: mtp-int4.safetensors)"},
         "int4_dense": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.(" + "|".join(c.replace(".", "\\.") for c in dense4 + ple4) + ")$"],
                        "weights": g(4, "bfloat16"), "layout": "int32 [N, K/8] (u = q + 8, LSB first) + bf16 scales [N, K/128]"},
         "int4_mtp": {"targets": ["re:mtp\\.(layers\\.0\\.self_attn\\.(q|k|v|o)_proj|fc_embedding|fc_hidden)$"], "weights": g(4, "bfloat16"),
@@ -573,8 +669,18 @@ def qengine_config(cfg, a, keep16, int8):
         "int8_ngram": {"targets": ["re:.*\\.ple_embedding\\.ngram_q8\\.shard_\\d+$"],
                        "weights": {"num_bits": 8, "type": "int", "symmetric": True, "strategy": "channel", "dynamic": False,
                                    "scale_dtype": "float16"},
-                       "layout": "uint8 rows of 162 bytes: 160 x int8 then the row's fp16 scale"},
+                       "layout": f"uint8 rows of {ng_w + 2} bytes: {ng_w} x int8 then the row's fp16 scale"},
     }
+    sh_t = ["re:.*\\.mlp\\.shared_expert\\.(gate_up|down)_proj$"]
+    if shared16:  # trunk BF16 (INT8 at load): only the MTP block's shared expert is quantised in the files
+        groups[f"int{bits}_shared_expert"] = {"targets": ["re:mtp\\.layers\\.0\\.mlp\\.shared_expert\\.(gate_up|down)_proj$"],
+                                              "weights": g(bits, "float16"),
+                                              "layout": pk.format(p="") + " + fp16 scales [N, K/128]; gate_up = gate rows then "
+                                                        "up rows (mtp-int4.safetensors; the trunk's shared experts are BF16)"}
+    else:
+        groups[f"int{bits}_shared_expert"] = {"targets": sh_t, "weights": g(bits, "float16"),
+                                              "layout": pk.format(p="") + " + fp16 scales [N, K/128]; gate_up = gate rows then "
+                                                        "up rows (trunk and MTP block)"}
     if int8:
         groups["int8_gdn"] = {"targets": ["re:.*\\.linear_attn\\.(" + "|".join(int8) + ")$"], "weights": g(8, "bfloat16"),
                               "layout": "int8 [N, K] (levels -127..127) + bf16 scales [N, K/128]"}
@@ -584,7 +690,8 @@ def qengine_config(cfg, a, keep16, int8):
                 "tensors; group naming follows compressed-tensors where it fits",
         "config_groups": groups,
         "ignore": ["lm_head", "re:.*\\.self_attn\\.(q|k|v|o)_proj$", "re:.*hyper_connection.*", "re:.*\\.mlp\\.gate$",
-                   "re:.*embed_tokens$"],
+                   "re:.*embed_tokens$"] + (["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.shared_expert\\.(gate|up|down)_proj$"]
+                                            if shared16 else []),
     }
     return cfg
 
@@ -618,9 +725,17 @@ def main():
     ap.add_argument("--token-rank", default="", help="token_rank.bin to copy (the MTP draft vocabulary, first 65,536 "
                     "rows of the rank-permuted lm_head); Qwen4-35B default: the Flash-Next checkpoint's (identical "
                     "tokenizer). Without one the engine drafts with the full 248,320-row head ([q35-draftv]: -21 %% speed)")
+    ap.add_argument("--expert-bits", type=int, default=4, choices=(4, 6, 8), help="routed experts (and the INT4-group shared "
+                    "experts, MTP included): 4 = INT4 g128; 6 / 8 = 6- / 8-bit g128 (weight_packed low nibbles + weight_hi "
+                    "high bits as nibbles; the engine build of that width, config.json qengine_expert_bits)")
+    ap.add_argument("--shared-bf16", action="store_true", help="keep the trunk's shared experts BF16 (the engine: INT8 "
+                    "g128 on its dense row kernels instead of INT4 groups; the MTP block keeps its INT4 copy)")
     ap.add_argument("--experts-gptq", default="", help="dir of experts_L<l>.safetensors (qfn_gptq.py experts): calibrated "
                     "GPTQ INT4 routed experts from the BF16 checkpoint instead of the AutoRound repack")
     a = ap.parse_args()
+    if a.shared_bf16:
+        raise SystemExit("--shared-bf16: this engine has no INT8 shared expert path (W6 keeps the shared expert as 6-bit groups)")
+    print(f"model: {NE} experts, hidden {H}, expert inter {I}, {NL} layers", flush=True)
     keep16 = tuple(c for c in a.keep_bf16.split(",") if c)
     int8 = tuple(c for c in a.int8.split(",") if c)
     for lst, nm in ((keep16, "--keep-bf16"), (int8, "--int8")):
@@ -682,7 +797,7 @@ def main():
         elif os.path.exists(os.path.join(a.src, "tokenizer-compat", fn)):  # [qwen4-35b] HF tokenizer files live there
             shutil.copy(os.path.join(a.src, "tokenizer-compat", fn), os.path.join(a.dst, fn))
     # the AutoRound repo ships the 27B tokenizer.json (pre-tokenizer \p{L}+ instead of Flash-Next's [\p{L}\p{M}]+):
-    # use the official one when it is in the HF cache
+    # use the official one when it is in the HF cache (Flash-Next sources only: Qwen4-35B ships its own)
     off = os.path.expanduser("~/.cache/qengine/hf/Qwen3.8-Flash-Next/tokenizer.json")
     if os.path.exists(off) and FAM.name == "qwen38-flash-next":
         shutil.copy(os.path.join(a.src, "tokenizer.json"), os.path.join(a.dst, "tokenizer.autoround.json"))
@@ -691,6 +806,7 @@ def main():
     if tr and os.path.exists(tr) and not os.path.exists(os.path.join(a.dst, "token_rank.bin")):
         shutil.copy(tr, os.path.join(a.dst, "token_rank.bin"))
     cfg = qengine_config(json.load(open(os.path.join(a.src, "config.json"))), a, keep16, int8)
+    cfg["qengine_expert_bits"] = a.expert_bits  # the engine build that reads this checkpoint (QE_EXPERT_BITS)
     if a.config_only:
         json.dump(cfg, open(os.path.join(a.dst, "config.json"), "w"), indent=1)
         print("config.json rewritten")
@@ -700,9 +816,10 @@ def main():
     t0 = time.time()
     # [q35-rev-l4] fork: the workers inherit FAM (a spawn / forkserver start would re-import with the Flash-Next default)
     with ProcessPoolExecutor(a.workers, mp_context=multiprocessing.get_context("fork")) as ex:
-        futs = [ex.submit(conv_layer, (L, a.src, a.dst, a.verify, a.dense_gptq, a.experts_gptq, keep16, int8)) for L in layers]
+        futs = [ex.submit(conv_layer, (L, a.src, a.dst, a.verify, a.dense_gptq, a.experts_gptq, keep16, int8, a.shared_bf16, a.expert_bits)) for L in layers]
         fb = None if a.skip_base else ex.submit(conv_base, (a.src, a.dst))
-        fm = None if a.skip_mtp else ex.submit(conv_mtp if a.mtp_int4 else conv_mtp_bf16, (a.src, a.dst))
+        fm = None if a.skip_mtp else (ex.submit(conv_mtp, (a.src, a.dst, a.expert_bits)) if a.mtp_int4 else
+                                      ex.submit(conv_mtp_bf16, (a.src, a.dst)))
         fm2 = ex.submit(conv_mtp_bf16, (a.src, a.dst)) if (a.mtp_int4 and not a.skip_mtp) else None
         for fu in futs:
             L, fn, keys, st, dt = fu.result()
