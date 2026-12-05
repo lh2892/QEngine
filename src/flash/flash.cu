@@ -1736,7 +1736,8 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
 // the per-group row gather alone reads the file in strided 4 KB pieces, ~1.4 GB/s when it is not cached)
 static void prefetch_experts(const SafeTensors& st, const std::string& pre, bool sync) {
     for (const char* n : {"mlp.experts.gate_up_proj.weight_packed", "mlp.experts.gate_up_proj.weight_scale",
-                          "mlp.experts.down_proj.weight_packed", "mlp.experts.down_proj.weight_scale"}) {
+                          "mlp.experts.down_proj.weight_packed", "mlp.experts.down_proj.weight_scale",
+                          "mlp.experts.gate_up_proj.weight_hi", "mlp.experts.down_proj.weight_hi"}) {  // (_hi: 6-bit)
         if (!st.has(pre + n)) continue;
         const TensorInfo& t = st.get(pre + n);
         const uintptr_t a = (uintptr_t)t.data & ~(uintptr_t)4095, e = (uintptr_t)t.data + t.nbytes;
@@ -1882,13 +1883,27 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
                                   &T(st, ep + "down_proj.weight_packed"), &T(st, ep + "down_proj.weight_scale")},
                                  {&T(st, sp + "gate_up_proj.weight_packed"), &T(st, sp + "gate_up_proj.weight_scale"),
                                   &T(st, sp + "down_proj.weight_packed"), &T(st, sp + "down_proj.weight_scale")}};
+    // 6-bit experts: the high 2 bits as a second nibble-packed tensor of each (weight_hi, the INT4 packing of u >> 4)
+    const TensorInfo* qh[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    if constexpr (kExpertBits >= 6) {
+        CHECK(st.has(ep + "gate_up_proj.weight_hi"), "flash: this build reads 6- / 8-bit experts (QE_EXPERT_BITS); %s has no "
+              "gate_up_proj.weight_hi (an INT4 checkpoint: use the INT4 build)", ep.c_str());
+        qh[0][0] = &T(st, ep + "gate_up_proj.weight_hi");
+        qh[0][1] = &T(st, ep + "down_proj.weight_hi");
+        qh[1][0] = &T(st, sp + "gate_up_proj.weight_hi");
+        qh[1][1] = &T(st, sp + "down_proj.weight_hi");
+    } else {
+        CHECK(!st.has(ep + "gate_up_proj.weight_hi"), "flash: %s holds 6- / 8-bit experts (weight_hi): they need the build "
+              "of that width (libqflash_q35_w6 / flash_run_q35_w6; config.json qengine_expert_bits)", ep.c_str());
+    }
     // staging of CH groups per batch, one record per group: gate_up rows [256][320] int32 + [256][20] f16, down
     // [2560][16] int32 + [2560][1] f16. Two pinned host + device buffers: the gather of batch j + 1 (FLASH_LOAD_THREADS
     // threads, the small row copies out of the mapped file are the cost) overlaps the copy and repack of batch j
     constexpr int CH = 64;
     const size_t gqw = (size_t)2 * GRP * (H / 8), gsw = (size_t)2 * GRP * (H / 128);
     const size_t dqw = (size_t)H * (GRP / 8), dsw = (size_t)H;
-    const size_t SG = (gqw * 4 + gsw * 2 + dqw * 4 + dsw * 2 + 255) / 256 * 256;
+    const size_t HIB = kExpertBits >= 6 ? gqw * 4 + dqw * 4 : 0;  // 6-bit: the high-bit nibbles of gate_up and down
+    const size_t SG = (gqw * 4 + gsw * 2 + dqw * 4 + dsw * 2 + HIB + 255) / 256 * 256;
     static const int nth = env_set("FLASH_LOAD_THREADS") ? std::max(1, env_int("FLASH_LOAD_THREADS", 8)) : 8;
     std::vector<int> ks;
     for (int k = 0; k < (NE + 1) * NGRP; k++)
@@ -1897,6 +1912,8 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     char* hbuf = g_hs.get(2 * CH * SG);
     char* dbuf = (char*)g_s1.get(2 * CH * SG);
     char* tmp = (char*)g_s2.get(gqw * 4 + gsw * 2);
+    char* hs6 = nullptr;  // 6-bit: interleave + repack scratch of the high-bit nibbles (stream-ordered reuse)
+    if constexpr (kExpertBits >= 6) CUDA_CHECK(cudaMalloc(&hs6, gqw * 4 + gsw * 2 + GG_Q + GG_S));
     cudaEvent_t ev[2];
     for (auto& x : ev) CUDA_CHECK(cudaEventCreateWithFlags(&x, cudaEventDisableTiming));
     bool rec[2] = {false, false};
@@ -1919,6 +1936,19 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         for (int row = 0; row < H; row++) {
             memcpy(&hdq[(size_t)row * (GRP / 8)], dq + ((size_t)row * (INTER / 8) + g * (GRP / 8)) * 4, GRP / 2);
             hds[row] = *(const uint16_t*)(ds + ((size_t)row * (INTER / 128) + g) * 2);
+        }
+        if constexpr (kExpertBits >= 6) {  // the high-bit nibbles, the same rows
+            int32_t* hgh = (int32_t*)(hds + dsw);
+            int32_t* hdh = hgh + gqw;
+            const char* gh = qh[sh][0]->data + (size_t)ee * 2 * INTER * (H / 8) * 4;
+            for (int half = 0; half < 2; half++)
+                for (int i = 0; i < GRP; i++) {
+                    const int row = half * INTER + g * GRP + i;
+                    memcpy(&hgh[(size_t)(half * GRP + i) * (H / 8)], gh + (size_t)row * (H / 8) * 4, H / 2);
+                }
+            const char* dh = qh[sh][1]->data + (size_t)ee * H * (INTER / 8) * 4;
+            for (int row = 0; row < H; row++)
+                memcpy(&hdh[(size_t)row * (GRP / 8)], dh + ((size_t)row * (INTER / 8) + g * (GRP / 8)) * 4, GRP / 2);
         }
     };
     for (size_t j0 = 0, bi = 0; j0 < ks.size(); j0 += CH, bi ^= 1) {
@@ -1949,6 +1979,27 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
             glu_interleave_rows(dgq, (const bf16*)dgs, 2 * GRP, H, (int32_t*)tmp, (bf16*)(tmp + gqw * 4), st_);
             repack_w4((const int32_t*)tmp, (const bf16*)(tmp + gqw * 4), 2 * GRP, H, (uint4*)dst, (bf16*)(dst + GG_Q), st_);
             repack_w4(ddq, (const bf16*)dds, H, GRP, (uint4*)(dst + GG_Q + GG_S), (bf16*)(dst + GG_Q + GG_S + GD_Q), st_);
+            if constexpr (kExpertBits == 8) {  // high nibbles: the same interleave + repack, into the high plane as is
+                int32_t* dgh = (int32_t*)(dds + dsw);
+                int32_t* ddh = dgh + gqw;
+                char* rs = hs6 + gqw * 4 + gsw * 2;  // (the repack's unused scale output)
+                glu_interleave_rows(dgh, (const bf16*)dgs, 2 * GRP, H, (int32_t*)hs6, (bf16*)(hs6 + gqw * 4), st_);
+                repack_w4((const int32_t*)hs6, (const bf16*)(hs6 + gqw * 4), 2 * GRP, H, (uint4*)(dst + GG_Q + GG_S + GD_Q + GD_S),
+                          (bf16*)rs, st_);
+                repack_w4(ddh, (const bf16*)dds, H, GRP, (uint4*)(dst + GG_Q + GG_S + GD_Q + GD_S + GG_H), (bf16*)rs, st_);
+            }
+            if constexpr (kExpertBits == 6) {  // high bits: the same interleave + repack as the nibbles, then 2 bits each
+                int32_t* dgh = (int32_t*)(dds + dsw);
+                int32_t* ddh = dgh + gqw;
+                char* rq = hs6 + gqw * 4 + gsw * 2;  // repacked high-bit nibbles (+ its unused scales)
+                glu_interleave_rows(dgh, (const bf16*)dgs, 2 * GRP, H, (int32_t*)hs6, (bf16*)(hs6 + gqw * 4), st_);
+                repack_w4((const int32_t*)hs6, (const bf16*)(hs6 + gqw * 4), 2 * GRP, H, (uint4*)rq, (bf16*)(rq + GG_Q), st_);
+                k_hi_compact<<<(unsigned)((GG_Q / 16 + 255) / 256), 256, 0, st_>>>((const uint4*)rq,
+                    (uint2*)(dst + GG_Q + GG_S + GD_Q + GD_S), GG_Q / 16);
+                repack_w4(ddh, (const bf16*)dds, H, GRP, (uint4*)rq, (bf16*)(rq + GD_Q), st_);
+                k_hi_compact<<<(unsigned)((GD_Q / 16 + 255) / 256), 256, 0, st_>>>((const uint4*)rq,
+                    (uint2*)(dst + GG_Q + GG_S + GD_Q + GD_S + GG_H), GD_Q / 16);
+            }
         }
         CUDA_CHECK(cudaEventRecord(ev[bi], st_));
         rec[bi] = true;
@@ -1956,6 +2007,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
     for (auto& x : ev) CUDA_CHECK(cudaEventDestroy(x));
+    if (hs6) CUDA_CHECK(cudaFree(hs6));
     g_s1.release();
     g_s2.release();
 }
@@ -6339,7 +6391,8 @@ void Worker::moe(Layer& L, int m) {
             // [q4g-dn2] down v2: one block per job, activations staged once (mb 727 -> 655 us, bit-identical);
             // FLASH_MOE_DN2=0 off (default on in the Qwen4 build)
 #ifdef QE_Q35
-            static const bool dn2 = env_int("FLASH_MOE_DN2", 1) != 0;
+            // (6-bit experts: k_moe_dn_q2 has no high-bit path yet, so k_moe_dn_q, which has)
+            static const bool dn2 = kExpertBits == 4 && env_int("FLASH_MOE_DN2", 1) != 0;
 #else
             static const bool dn2 = env_int("FLASH_MOE_DN2", 0) != 0;
 #endif
