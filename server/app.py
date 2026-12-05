@@ -5133,7 +5133,16 @@ def resolve_model_args(args):
         args.engine_lib = lib if os.path.exists(lib) else os.path.join(ROOT, "build", "libqengine.so")
     if d.get("own_template"):  # GLM: the model's own template unless one was given explicitly
         own = os.path.join(args.model, "chat_template.jinja")
-        if os.path.exists(own) and (args.template is None or os.path.basename(args.template) == "qwen38_syssafe.jinja"):
+        given = os.path.basename(args.template) if args.template else None
+        # qwen38_syssafe_low.jinja (a deployment's copy of qwen38_syssafe with default effort low, passed by a service
+        # unit for every model) counts as not given too: a Qwen3.8 template cannot render the Qwen4 format; its
+        # effort default carries over as --reasoning-effort low unless one is set
+        if os.path.exists(own) and given in (None, "qwen38_syssafe.jinja", "qwen38_syssafe_low.jinja"):
+            if given == "qwen38_syssafe_low.jinja" and args.reasoning_effort is None and prof.q35:
+                args.reasoning_effort = "low"
+            if given == "qwen38_syssafe_low.jinja":
+                print(f"[server] {given} is a Qwen3.8 template: using the model's own {own}"
+                      + (" (default effort low)" if prof.q35 else ""))
             args.template = own
     global TOOL_FORMAT, PARSER
     TOOL_FORMAT = d.get("tool_format", "qwen")
