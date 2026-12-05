@@ -53,10 +53,44 @@ __device__ __forceinline__ void q_dequant16(uint32_t q0, uint32_t q1, uint32_t a
     a[3] = (q1 ^ 0x80808080u) & 0xF0F0F0F0u;
 }
 #if defined(QE_Q35) && !defined(QE_NO_W16)
-constexpr bool kQW16 = true;  // Qwen4 build: gate_up / down v2 use q_dequant16 (QE_NO_W16 at build time: the old unpack)
+// Qwen4 build: gate_up / down v2 use q_dequant16 (QE_NO_W16 at build time: the old unpack); INT4 experts only
+// (6-bit experts: q_dequant_w, the weight scale as stored)
+constexpr bool kQW16 = kExpertBits == 4;
 #else
 constexpr bool kQW16 = false;
 #endif
+// 6-bit experts (kExpertBits 6): the 4 even (odd = 0) or odd (odd = 1) nibbles of word q with their high 2 bits (H: the
+// word's 16 high bits, values 0..3 at bits 2 i, values 4..7 at 16 + 2 (i - 4); flash.h GG_H) -> 4 signed int8 bytes
+// u - 32 (same byte order as q_nib4)
+__device__ __forceinline__ uint32_t q_nib6(uint32_t q, uint32_t H, int odd) {
+    const uint32_t e = (H >> (2 * odd)) & 0x00330033u;
+    const uint32_t hb = (e & 0x00030003u) | ((e & 0x00300030u) << 4);
+    const uint32_t u = ((q >> (4 * odd)) & 0x0F0F0F0Fu) | (hb << 4) | 0x80808080u;
+    return (u - 0x20202020u) ^ 0x80808080u;
+}
+// 8-bit experts: the 4 even / odd nibbles of q with their high nibbles (hq: the same layout) -> 4 signed bytes u - 128
+__device__ __forceinline__ uint32_t q_nib8(uint32_t q, uint32_t hq, int odd) {
+    const uint32_t u = ((q >> (4 * odd)) & 0x0F0F0F0Fu) | (((hq >> (4 * odd)) & 0x0F0F0F0Fu) << 4);
+    return u ^ 0x80808080u;
+}
+// q_dequant of the words of k32 step `pair` (0: words 0, 1; 1: words 2, 3) of a lane's uint4, h = their high bits
+__device__ __forceinline__ void q_dequant_w(uint32_t q0, uint32_t q1, const HiVec& h, int pair, uint32_t a[4]) {
+    if constexpr (kExpertBits == 8) {
+        const uint32_t h0 = hi_comp(h, 2 * pair), h1 = hi_comp(h, 2 * pair + 1);
+        a[0] = q_nib8(q0, h0, 0);
+        a[1] = q_nib8(q0, h0, 1);
+        a[2] = q_nib8(q1, h1, 0);
+        a[3] = q_nib8(q1, h1, 1);
+    } else if constexpr (kExpertBits == 6) {
+        const uint32_t hw = hi_comp(h, pair);
+        a[0] = q_nib6(q0, hw, 0);
+        a[1] = q_nib6(q0, hw, 1);
+        a[2] = q_nib6(q1, hw >> 8, 0);
+        a[3] = q_nib6(q1, hw >> 8, 1);
+    } else {
+        q_dequant(q0, q1, a);
+    }
+}
 __device__ __forceinline__ float q_scale(float amax) {  // 22 significant bits: M * sx exact in fp32
     return amax > 0.f ? __uint_as_float(__float_as_uint(amax / 127.f) & ~3u) : 1.f;
 }
@@ -214,10 +248,12 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
     }
     const int tw0 = WT == 2 ? 2 * warp : 8 * rh + warp;  // first 16-row tile of the warp
     const uint4* qp[WT];
+    const HiVec* hp[WT];  // (6-bit experts: the high bits)
     const __half* sp[WT];
 #pragma unroll
     for (int a = 0; a < WT; a++) {
         qp[a] = pj.w.gq + (size_t)(tw0 + a) * chunks * 32 + lane;
+        hp[a] = pj.w.gh + (size_t)(tw0 + a) * chunks * 32 + lane;
         sp[a] = pj.w.gs + (size_t)(tw0 + a) * groups * 16;
     }
     float acc[WT][NTT][4];
@@ -228,26 +264,38 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
 #pragma unroll
     for (int s = 0; s < NST - 1; s++) stage(s);
     uint4 wn[WT][2], wn2[WT][2];  // weights of the next two steps
+    HiVec hn[WT][2], hn2[WT][2];  // their high bits (6-bit experts)
     __half sn[WT][2], sn2[WT][2];  // weight scales (rows g, g + 8) of the next two steps
 #pragma unroll
     for (int a = 0; a < WT; a++) {
         wn[a][0] = __ldg(qp[a]); wn[a][1] = __ldg(qp[a] + 32);
         wn2[a][0] = __ldg(qp[a] + 64); wn2[a][1] = __ldg(qp[a] + 96);
+        if constexpr (kExpertBits >= 6) {
+            hn[a][0] = __ldg(hp[a]); hn[a][1] = __ldg(hp[a] + 32);
+            hn2[a][0] = __ldg(hp[a] + 64); hn2[a][1] = __ldg(hp[a] + 96);
+        } else {
+            hn[a][0] = hn[a][1] = hn2[a][0] = hn2[a][1] = HiVec{};
+        }
         sn[a][0] = sp[a][g]; sn[a][1] = sp[a][g + 8];
         sn2[a][0] = sp[a][16 + g]; sn2[a][1] = sp[a][24 + g];
     }
     for (int ks = 0; ks < NKS; ks++) {
         const int b = ks % NST;
         uint4 w[WT][2];
+        HiVec h[WT][2];
         float sw0[WT], sw8[WT];
 #pragma unroll
         for (int a = 0; a < WT; a++) {
             w[a][0] = wn[a][0]; w[a][1] = wn[a][1]; wn[a][0] = wn2[a][0]; wn[a][1] = wn2[a][1];
+            h[a][0] = hn[a][0]; h[a][1] = hn[a][1]; hn[a][0] = hn2[a][0]; hn[a][1] = hn2[a][1];
             sw0[a] = __half2float(sn[a][0]); sw8[a] = __half2float(sn[a][1]);
             if constexpr (kQW16) { sw0[a] *= 0.0625f; sw8[a] *= 0.0625f; }
             sn[a][0] = sn2[a][0]; sn[a][1] = sn2[a][1];
             if (ks + 2 < NKS) {
                 wn2[a][0] = __ldg(qp[a] + (size_t)(2 * ks + 4) * 32); wn2[a][1] = __ldg(qp[a] + (size_t)(2 * ks + 5) * 32);
+                if constexpr (kExpertBits >= 6) {
+                    hn2[a][0] = __ldg(hp[a] + (size_t)(2 * ks + 4) * 32); hn2[a][1] = __ldg(hp[a] + (size_t)(2 * ks + 5) * 32);
+                }
                 sn2[a][0] = sp[a][(ks + 2) * 16 + g]; sn2[a][1] = sp[a][(ks + 2) * 16 + g + 8];
             }
         }
@@ -264,7 +312,10 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
             uint32_t A[WT][2][4];      // [tile][k32 step][fragment]
 #pragma unroll
             for (int a = 0; a < WT; a++) {
-                if constexpr (kQW16) {
+                if constexpr (kExpertBits >= 6) {
+                    q_dequant_w(w[a][c].x, w[a][c].y, h[a][c], 0, A[a][0]);
+                    q_dequant_w(w[a][c].z, w[a][c].w, h[a][c], 1, A[a][1]);
+                } else if constexpr (kQW16) {
                     q_dequant16(w[a][c].x, w[a][c].y, A[a][0]);
                     q_dequant16(w[a][c].z, w[a][c].w, A[a][1]);
                 } else {
@@ -422,11 +473,18 @@ __device__ __forceinline__ void dn_q_job(const PfJob* __restrict__ jobs, int job
     for (int k = 0; k < ngj; k++) {
         const PfJob pj = jobs[job + k];
         uint4 w[TT][2];
+        HiVec h[TT][2];  // (6-bit experts: the high bits)
         float s0[TT], s8[TT];
 #pragma unroll
         for (int a = 0; a < TT; a++) {
             const uint4* qp = pj.w.dq + (size_t)(rb + a) * 2 * 32 + lane;
             w[a][0] = __ldg(qp); w[a][1] = __ldg(qp + 32);
+            if constexpr (kExpertBits >= 6) {
+                const HiVec* hq = pj.w.dh + (size_t)(rb + a) * 2 * 32 + lane;
+                h[a][0] = __ldg(hq); h[a][1] = __ldg(hq + 32);
+            } else {
+                h[a][0] = h[a][1] = HiVec{};
+            }
             s0[a] = __half2float(pj.w.ds[(rb + a) * 16 + g]);
             s8[a] = __half2float(pj.w.ds[(rb + a) * 16 + g + 8]);
         }
@@ -448,8 +506,8 @@ __device__ __forceinline__ void dn_q_job(const PfJob* __restrict__ jobs, int job
             uint32_t A[TT][2][4];
 #pragma unroll
             for (int a = 0; a < TT; a++) {
-                q_dequant(w[a][c].x, w[a][c].y, A[a][0]);
-                q_dequant(w[a][c].z, w[a][c].w, A[a][1]);
+                q_dequant_w(w[a][c].x, w[a][c].y, h[a][c], 0, A[a][0]);
+                q_dequant_w(w[a][c].z, w[a][c].w, h[a][c], 1, A[a][1]);
             }
 #pragma unroll
             for (int s2 = 0; s2 < 2; s2++)

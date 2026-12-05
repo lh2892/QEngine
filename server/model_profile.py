@@ -174,6 +174,11 @@ class Profile:
             qq = cfg.get("qengine_quant") or {}
             if qq.get("dense_gptq_int4_trunk") or qq.get("dense_rtn_int4_trunk"):  # ([q4int2-review L9] RTN too)
                 self.defaults["served_name"] = Q35_DEFAULTS["served_name"] + "-int4"
+            # 6-bit routed experts (tools/convert_flash_next.py --expert-bits 6: config.json qengine_expert_bits): the
+            # engine built for them (libqflash_q35_w6)
+            eb = cfg.get("qengine_expert_bits") or 4
+            if eb == 6:
+                self.defaults["lib"] = "build/libqflash_q35_w6.so"
 
     @property
     def is_glm(self):
