@@ -133,6 +133,18 @@ def pack_rows(u):
     return w.to(torch.int32)
 
 
+def pack_hi2(h):
+    """h: int32 [N, K] in 0..3 (the high bits u >> 4 of 6-bit codes) -> int32 [N, K/16], QEngine's INT6 weight_hi layout
+    (1.7.3+, the A-INT6 checkpoints): 2-bit fields, 16 per int32, column c at bits 2 (c % 16) of word c / 16"""
+    N, K = h.shape
+    h = h.reshape(N, K // 16, 16).to(torch.int64)
+    w = torch.zeros(N, K // 16, dtype=torch.int64)
+    for j in range(16):
+        w |= h[:, :, j] << (2 * j)
+    w = torch.where(w >= 2**31, w - 2**32, w)
+    return w.to(torch.int32)
+
+
 def unpack_rows(q):
     """int32 [..., N, K/8] -> int32 [..., N, K] values 0..15"""
     q = q.to(torch.int64) & 0xFFFFFFFF
@@ -246,7 +258,8 @@ def rtn_int4(w, scale_dtype, search=True):
 
 def rtn_bits(w, bits, scale_dtype, search=True):
     """symmetric RTN at `bits` (4 or 6), group 128, clip search as rtn_int4; u = q + 2^(bits-1) -> (packed low
-    nibbles int32 [N, K/8], packed high bits (u >> 4, one nibble each; None for 4 bits), scale [N, K/128], stats).
+    nibbles int32 [N, K/8], high bits (u >> 4) int32 [N, K/16] in QEngine's INT6 layout (pack_hi2; None for 4 bits),
+    scale [N, K/128], stats).
     bits 4 gives exactly rtn_int4's tensors."""
     if bits == 4:
         q, s, st = rtn_int4(w, scale_dtype, search)
@@ -271,7 +284,7 @@ def rtn_bits(w, bits, scale_dtype, search=True):
     s0 = (amax / qmax).to(scale_dtype).float()  # plain absmax RTN for comparison (as rtn_int4 reports it)
     d0 = (torch.clamp(torch.round(g / s0), qmin, qmax) * s0).reshape(N, K)
     rel0 = ((d0 - wf).norm() / wf.norm().clamp_min(1e-12)).item()
-    return pack_rows(u & 15), pack_rows(u >> 4), best_s.reshape(N, K // 128).to(scale_dtype), {"rel_err": rel, "rel_err_absmax": rel0}
+    return pack_rows(u & 15), pack_hi2(u >> 4), best_s.reshape(N, K // 128).to(scale_dtype), {"rel_err": rel, "rel_err_absmax": rel0}
 
 
 # ---------------------------------------------------------------- per-unit conversion
@@ -341,8 +354,8 @@ def conv_layer(args):
         assert tuple(gu.shape) == (NE, 2 * I, H) and tuple(dn.shape) == (NE, H, I), \
             ("fused experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
         errs = {"gate_proj": [], "up_proj": [], "down_proj": []}
-        gu_h = torch.empty_like(gu_q) if bits > 4 else None  # 6-bit: the high bits (weight_hi)
-        dn_h = torch.empty_like(dn_q) if bits > 4 else None
+        gu_h = gu_q.new_empty(*gu_q.shape[:-1], gu_q.shape[-1] // 2) if bits > 4 else None  # 6-bit: the high bits (weight_hi)
+        dn_h = dn_q.new_empty(*dn_q.shape[:-1], dn_q.shape[-1] // 2) if bits > 4 else None
         for e in range(NE):
             for nm, w, qd, sd, hd, r0 in (("gate_proj", gu[e, :I], gu_q, gu_s, gu_h, 0), ("up_proj", gu[e, I:], gu_q, gu_s, gu_h, I),
                                           ("down_proj", dn[e], dn_q, dn_s, dn_h, 0)):
@@ -533,8 +546,8 @@ def conv_mtp(args):
             ("fused MTP experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
         part = {"gate_proj": lambda e: gu[e, :I], "up_proj": lambda e: gu[e, I:], "down_proj": lambda e: dn[e]}
         stats["mtp.experts_source"] = "fused gate_up_proj / down_proj"
-    gu_h = torch.empty_like(gu_q) if bits > 4 else None
-    dn_h = torch.empty_like(dn_q) if bits > 4 else None
+    gu_h = gu_q.new_empty(*gu_q.shape[:-1], gu_q.shape[-1] // 2) if bits > 4 else None
+    dn_h = dn_q.new_empty(*dn_q.shape[:-1], dn_q.shape[-1] // 2) if bits > 4 else None
     for e in range(NE):
         b = f"{pre}mlp.experts.{e}."
         for nm, qd, sd, hd, r0 in (("gate_proj", gu_q, gu_s, gu_h, 0), ("up_proj", gu_q, gu_s, gu_h, I), ("down_proj", dn_q, dn_s, dn_h, 0)):
@@ -650,11 +663,11 @@ def qengine_config(cfg, a, keep16, int8):
     }
     g = lambda nb, sdt: {"num_bits": nb, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128,
                          "dynamic": False, "scale_dtype": sdt}
-    # 4-bit: weight_packed int32 [.., N, K/8], u = q + 8, LSB first; 6 / 8-bit: u = q + 2^(bits-1), its low nibbles in
-    # weight_packed and its high bits (u >> 4) as nibbles in weight_hi, both int32 [.., N, K/8]
+    # 4-bit: weight_packed int32 [.., N, K/8], u = q + 8, LSB first; 6-bit: u = q + 32, its low nibbles in weight_packed
+    # int32 [.., N, K/8] and its high bits (u >> 4) in weight_hi int32 [.., N, K/16] (QEngine's INT6 layout, 1.7.3+)
     pk = ("int32 [{p}N, K/8] (u = q + 8, LSB first)" if bits == 4 else
           "u = q + " + str(2 ** (bits - 1)) + ": weight_packed int32 [{p}N, K/8] (low nibbles of u, LSB first) + weight_hi "
-          "int32 [{p}N, K/8] (u >> 4, one nibble each)")
+          "int32 [{p}N, K/16] (u >> 4, 2-bit fields, 16 per int32 in column order: QEngine's INT6 layout)")
     groups = {
         f"int{bits}_experts": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.experts\\.(gate_up|down)_proj$",
                                            "re:mtp\\.layers\\.0\\.mlp\\.experts\\.(gate_up|down)_proj$"],
@@ -725,16 +738,17 @@ def main():
     ap.add_argument("--token-rank", default="", help="token_rank.bin to copy (the MTP draft vocabulary, first 65,536 "
                     "rows of the rank-permuted lm_head); Qwen4-35B default: the Flash-Next checkpoint's (identical "
                     "tokenizer). Without one the engine drafts with the full 248,320-row head ([q35-draftv]: -21 %% speed)")
-    ap.add_argument("--expert-bits", type=int, default=4, choices=(4, 6, 8), help="routed experts (and the INT4-group shared "
-                    "experts, MTP included): 4 = INT4 g128; 6 / 8 = 6- / 8-bit g128 (weight_packed low nibbles + weight_hi "
-                    "high bits as nibbles; the engine build of that width, config.json qengine_expert_bits)")
+    ap.add_argument("--expert-bits", type=int, default=4, choices=(4, 6), help="routed experts (and the INT4-group shared "
+                    "experts, MTP included): 4 = INT4 g128; 6 = 6-bit g128 RTN in QEngine's INT6 layout (weight_packed low "
+                    "nibbles + weight_hi 2-bit high bits, 1.7.3+; the stock engine loads it)")
     ap.add_argument("--shared-bf16", action="store_true", help="keep the trunk's shared experts BF16 (the engine: INT8 "
                     "g128 on its dense row kernels instead of INT4 groups; the MTP block keeps its INT4 copy)")
     ap.add_argument("--experts-gptq", default="", help="dir of experts_L<l>.safetensors (qfn_gptq.py experts): calibrated "
                     "GPTQ INT4 routed experts from the BF16 checkpoint instead of the AutoRound repack")
     a = ap.parse_args()
-    if a.shared_bf16:
-        raise SystemExit("--shared-bf16: this engine has no INT8 shared expert path (W6 keeps the shared expert as 6-bit groups)")
+    if a.shared_bf16 and a.expert_bits == 4:
+        raise SystemExit("--shared-bf16 needs --expert-bits 6: the engine's INT8 shared expert runs beside NF4 / kf / INT6 "
+                         "experts, not INT4 (1.7.3+)")
     print(f"model: {NE} experts, hidden {H}, expert inter {I}, {NL} layers", flush=True)
     keep16 = tuple(c for c in a.keep_bf16.split(",") if c)
     int8 = tuple(c for c in a.int8.split(",") if c)
@@ -806,7 +820,8 @@ def main():
     if tr and os.path.exists(tr) and not os.path.exists(os.path.join(a.dst, "token_rank.bin")):
         shutil.copy(tr, os.path.join(a.dst, "token_rank.bin"))
     cfg = qengine_config(json.load(open(os.path.join(a.src, "config.json"))), a, keep16, int8)
-    cfg["qengine_expert_bits"] = a.expert_bits  # the engine build that reads this checkpoint (QE_EXPERT_BITS)
+    if a.expert_bits == 6:
+        cfg["qengine_expert_layout"] = "int6"  # descriptive: the engine reads the format from weight_hi (1.7.3+)
     if a.config_only:
         json.dump(cfg, open(os.path.join(a.dst, "config.json"), "w"), indent=1)
         print("config.json rewritten")
