@@ -1358,14 +1358,22 @@
         return true;
     }
     // ---- pinned prefixes (FLASH_PREFIX_GB)
-    // drop the least recently used pinned prefix (no priority, user decision 2026-11-12); false: none
+    // drop a pinned prefix; false: none. Segmented LRU: the least recently used of the pins not reused lately (never
+    // since they were made, or not for FLASH_PIN_PROTECT_H hours) goes first, so system prompts that change on every run
+    // do not push out the stable ones; when every pin was reused lately, the least recently used of all
     bool drop_pin(const char* why) {
+        const double now = now_ms() / 1e3;
         auto v = pins.end();
-        for (auto it = pins.begin(); it != pins.end(); ++it)
-            if (&*it != hold_pin && (v == pins.end() || it->used < v->used)) v = it;
+        bool vp = false;
+        for (auto it = pins.begin(); it != pins.end(); ++it) {
+            if (&*it == hold_pin) continue;
+            const bool p = pin_protected(*it, now);
+            if (v == pins.end() || (vp && !p) || (p == vp && it->used < v->used)) v = it, vp = p;
+        }
         if (v == pins.end()) return false;
-        fprintf(stderr, "[qflash] archive: pinned prefix %zu tokens dropped (%s; %.2f GB, pinned %.2f of %.2f GB)\n",
-                v->toks.size(), why, v->bytes / 1e9, (pin_used - v->bytes) / 1e9, pin_budget / 1e9);
+        fprintf(stderr, "[qflash] archive: pinned prefix %zu tokens dropped (%s; reused %d times%s; %.2f GB, pinned %.2f of %.2f GB)\n",
+                v->toks.size(), why, v->hits, vp ? ", every pin protected" : "", v->bytes / 1e9,
+                (pin_used - v->bytes) / 1e9, pin_budget / 1e9);
         pin_used -= v->bytes;
         pins.erase(v);
         n_pin_drop++;
@@ -1376,13 +1384,27 @@
             if (x.steer == sk && (int)x.toks.size() == pos && std::equal(x.toks.begin(), x.toks.end(), ids)) return &x;
         return nullptr;
     }
+    // a new conversation started from at least a pin's tokens (from the pin, or from another conversation's checkpoint
+    // while those are still in the archive): every such pin was reused, so the eviction tiers see it before the
+    // conversations of its agent kind are gone (a turn of the same conversation is no reuse: the caller skips it)
+    void touch_pins(const int* ids, int L, long long sk, const Pin* skip) {
+        const double now = now_ms() / 1e3;
+        for (auto& x : pins)
+            if (&x != skip && x.steer == sk && (int)x.toks.size() <= L && std::equal(x.toks.begin(), x.toks.end(), ids)) {
+                x.hits++;
+                x.t_used = now;
+                x.used = ++tick;
+            }
+    }
     // pin the system end of slot s at pos (its rows [0, pos) are in its region, st = its committed state at pos)
     void pin_prefix(int s, int pos, const std::shared_ptr<State>& st) {
         Slot& q = sl[s];
         Conv* c = q.conv;
         if (!pin_budget || !budget || !c || pos < ckpt_min || (int)q.hist.size() < pos) return;
-        if (Pin* x = find_pin(q.hist.data(), pos, c->steer)) {
+        if (Pin* x = find_pin(q.hist.data(), pos, c->steer)) {  // the same system end again: a reuse
             x->used = ++tick;
+            x->hits++;
+            x->t_used = now_ms() / 1e3;
             return;
         }
         if (qe_memp::holding()) return;  // (host memory pressure: no new pinned prefix)
@@ -1418,10 +1440,12 @@
         p.st = st;
         p.bytes = need;
         p.used = ++tick;
+        p.t_used = now_ms() / 1e3;
         pins.push_back(std::move(p));
         pin_used += need;
         n_pin++;
-        fprintf(stderr, "[qflash] archive: pinned system prefix %d tokens of slot %d (%.2f GB: KV %.2f + state %.2f; "
-                        "pinned %.2f of %.2f GB, %zu prefixes, %.1f ms)\n", pos, s, need / 1e9, (need - blob_bytes(*st)) / 1e9,
+        fprintf(stderr, "[qflash] archive: pinned system %s %d tokens of slot %d (%.2f GB: KV %.2f + state %.2f; "
+                        "pinned %.2f of %.2f GB, %zu prefixes, %.1f ms)\n", st->kind == 5 ? "head" : "prefix", pos, s,
+                need / 1e9, (need - blob_bytes(*st)) / 1e9,
                 blob_bytes(*st) / 1e9, pin_used / 1e9, pin_budget / 1e9, pins.size(), now_ms() - t0);
     }

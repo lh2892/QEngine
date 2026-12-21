@@ -350,6 +350,8 @@ struct Pin {
     std::shared_ptr<State> st;
     size_t bytes = 0;         // host bytes of kv + st (counted in the pin budget, not the archive's)
     unsigned long long used = 0;
+    int hits = 0;             // starts that reused it after it was made (a pin start, or the same system end met again)
+    double t_used = 0;        // s, last pinned or reused
 };
 static size_t blob_bytes(const HBlob& b) {
     size_t t = 0;
@@ -794,6 +796,21 @@ struct FE {
     bool tail_cheap() const {  // every card <= 10 GB of host-backed experts: a prefill stop costs no expert restage
         for (Worker* w : W) if (w->cold_bytes() > 10e9) return false;
         return true;
+    }
+    // a divergence point inside the system part (the shared head of two system prompts that differ near their end, e.g. by
+    // a date line) is pinned like the system end, if at least this many tokens in (FLASH_PIN_HEAD_MIN, 0: off). Without it
+    // the head survives only as the conversation's own checkpoints, the oldest of which go first (ckpt_keep), so a later
+    // prompt with the same head and a different tail starts from 0 once that conversation has grown.
+    int pin_head_min = 4096;
+    // pin eviction (segmented LRU): a pin reused within this many hours is protected; the budget drops the unprotected ones
+    // first (FLASH_PIN_PROTECT_H, 0: plain LRU)
+    double pin_protect_h = 48;
+    bool pin_protected(const Pin& x, double now) const {
+        return pin_protect_h > 0 && x.hits > 0 && now - x.t_used < pin_protect_h * 3600;
+    }
+    // the state at pos is a pin candidate: the system end (kind 1), or a divergence point in the system part (kind 5)
+    bool pin_worthy(int kind, int pos, int hint) const {
+        return kind == 1 || (kind == 5 && pin_head_min > 0 && pos >= pin_head_min && pos < hint);
     }
     unsigned long long tick = 0;
     const Conv* hold = nullptr;   // the conversation a start is restoring from (never evicted meanwhile)

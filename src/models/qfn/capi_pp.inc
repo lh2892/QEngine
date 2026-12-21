@@ -151,7 +151,7 @@ static void ppb_finish(FE* e, FE::Pf& pf) {
         st->kind = ck_kind(e, pf, pos);
         if (arch_check_on()) { st->sum = arch_sum(*st); st->sealed = true; e->arch_verify(*st, "async checkpoint", -1); }
         e->add_ck(e->sl[pf.slot].conv, st);
-        if (st->kind == 1) e->pin_prefix(pf.slot, pos, st);
+        if (e->pin_worthy(st->kind, pos, pf.hint)) e->pin_prefix(pf.slot, pos, st);
     }
     pf.cks.clear();
     pf.ckst.clear();

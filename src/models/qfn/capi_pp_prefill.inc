@@ -439,7 +439,7 @@ static void cp_ck_finish(FE* e, FE::Pf& pf) {
         st->kind = pf.ckk[k];
         if (arch_check_on()) { st->sum = arch_sum(*st); st->sealed = true; e->arch_verify(*st, "async checkpoint", -1); }
         e->add_ck(e->sl[pf.slot].conv, st);
-        if (st->kind == 1) e->pin_prefix(pf.slot, st->pos, st);
+        if (e->pin_worthy(st->kind, st->pos, pf.hint)) e->pin_prefix(pf.slot, st->pos, st);
     }
     if (h.ck_check) {
         auto tp = e->save_state(pf.slot, false, 2, FE::ROOM_NONE, false);

@@ -298,6 +298,11 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     const char* src = "new";  // where the start resumed (slow-start log)
     bool l_ck = false;         // the resume point L is a checkpoint the conversation keeps ([qfn-ck-near])
     double ms_save = 0, ms_pin = 0;
+    // a new conversation (from a pin, or from a checkpoint another conversation could share: a system end, a periodic
+    // checkpoint or a divergence point), not the next turn of one (its live or archived end, its prompt-end state 7, its
+    // turn-end checkpoint 4 or prompt end - 1 state 2, all of which 1.5.0 resumes a conversation's own next turn from)
+    const bool new_start = !s.live && (s.pin || (s.c && s.st && s.st != s.c->end &&
+                                                 (s.st->kind == 1 || s.st->kind == 3 || s.st->kind == 5)));
     e->hold = s.c;
     int L = 0, y = -1;
     e->last_copied = 0;
@@ -451,6 +456,8 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
         target->kv_n = L;
         target->ck.push_back(pn.st);
         pn.used = ++e->tick;
+        pn.hits++;
+        pn.t_used = FE::now_ms() / 1e3;
         e->n_pin_hit++;
         e->last_copied = L;
         e->last_from_archive = true;
@@ -490,6 +497,7 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
             it = it->slot < 0 ? e->convs.erase(it) : std::next(it);
         target->ck.clear();
     }
+    if (e->pin_budget && new_start && L > 0) e->touch_pins(ids, L, sk, s.pin);
     // a start resumed exactly at its system end from a conversation's checkpoint: that prefix is pinned if it is not yet
     // (the pin was dropped, or the checkpoint predates it)
     if (e->pin_budget && hint == L && L > 0 && !s.pin && !s.live && s.st && !s.st->pend) {
@@ -653,7 +661,8 @@ static void take_ck(FE* e, const FE::Pf& pf, int pos) {
     if (kind == 8 && e->sl[pf.slot].conv) kve::drop_oldest_kind(*e->sl[pf.slot].conv, 8, e->ckpt_tail - 1);
     auto st = e->save_state(pf.slot, false, kind);
     e->add_ck(e->sl[pf.slot].conv, st);  // (the prompt's slot: qe_prefill_multi)
-    if (kind == 1) e->pin_prefix(pf.slot, pos, st);  // the system end of an agent kind: pinned outside the LRU
+    // the system end of an agent kind, or the shared head of a system part that changed near its end: pinned outside the LRU
+    if (e->pin_worthy(kind, pos, pf.hint)) e->pin_prefix(pf.slot, pos, st);
 }
 
 // debug, off by default: FLASH_PF_PASS_LOG=1 prints every prefill pass (rows, prompts, wall ms); FLASH_PROF_PF=a,b:

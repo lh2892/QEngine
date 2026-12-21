@@ -1546,6 +1546,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->budget = gb > 0 ? (size_t)(gb * 1e9) : 0;
         e->ckpt_every = std::max(0, env_int("FLASH_CKPT", e->ckpt_every));  // 0 (or below): no periodic checkpoints
         e->ckpt_min = env_int("FLASH_CKPT_MIN", e->ckpt_min);
+        e->pin_head_min = std::max(0, env_int("FLASH_PIN_HEAD_MIN", e->pin_head_min));
+        e->pin_protect_h = std::max(0.0, env_double("FLASH_PIN_PROTECT_H", e->pin_protect_h));
         e->end_cut = env_int("FLASH_END_CUT", e->end_cut);
         e->reserve = env_int("FLASH_SLOT_RESERVE", e->reserve);
         e->sl.assign(e->W[0]->num_slots(), Slot{});
